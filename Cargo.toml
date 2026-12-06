@@ -24,7 +24,7 @@ hyper-util = { version = "0", features = ["tokio"] }
 itertools = "0"
 jiff = "0"
 memory-stats = { version = "1", features = ["always_use_statm"] }
-metrics = "0.24"
+metrics = "0.25"
 metrics-exporter-prometheus = { version = "0", default-features = false, features = ["http-listener"] }
 metrics-util = "0"
 object_store = { version = "0.14", features = [] }
