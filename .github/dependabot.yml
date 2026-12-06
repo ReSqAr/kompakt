@@ -1,26 +1,19 @@
 version: 2
 
-# Grouping strategy: one PR per ecosystem per week for minor/patch bumps,
-# and one separate PR for major bumps (which need a closer look).
+# One weekly PR containing every dependency update across all ecosystems.
 # Security updates are not grouped here; Dependabot handles those separately.
+multi-ecosystem-groups:
+  all-dependencies:
+    schedule:
+      interval: weekly
+
 updates:
   - package-ecosystem: cargo
     directory: /
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      cargo-minor-patch:
-        patterns: ["*"]
-        update-types: [minor, patch]
-      cargo-major:
-        patterns: ["*"]
-        update-types: [major]
+    patterns: ["*"]
+    multi-ecosystem-group: all-dependencies
 
   - package-ecosystem: github-actions
     directory: /
-    schedule:
-      interval: weekly
-    groups:
-      github-actions:
-        patterns: ["*"]
+    patterns: ["*"]
+    multi-ecosystem-group: all-dependencies
