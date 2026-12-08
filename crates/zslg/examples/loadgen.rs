@@ -1180,11 +1180,11 @@ fn spawn_runtime_metrics(role: &'static str, node: String) {
         tokio_metrics::RuntimeMetricsReporterBuilder::default()
             .with_interval(Duration::from_secs(1))
             .with_metrics_transformer(move |name| {
-                metrics::Key::from_parts(
+                metrics_v024::Key::from_parts(
                     name,
                     vec![
-                        metrics::Label::new("role", role),
-                        metrics::Label::new("node", node.clone()),
+                        metrics_v024::Label::new("role", role),
+                        metrics_v024::Label::new("node", node.clone()),
                     ],
                 )
             })
@@ -1452,6 +1452,8 @@ fn install_recorder()
         .build_recorder();
     let handle = recorder.handle();
     metrics::set_global_recorder(recorder).map_err(|_| "global metrics recorder already set")?;
+    // tokio-metrics writes to metrics 0.24; forward it into the recorder above.
+    common::tokio_bridge::install();
     Ok(handle)
 }
 
