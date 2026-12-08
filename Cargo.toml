@@ -22,13 +22,13 @@ http-body-util = "0"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0", features = ["tokio"] }
 itertools = "0"
-jiff = "0"
+jiff = "1"
 memory-stats = { version = "1", features = ["always_use_statm"] }
 metrics = "0.24"
-metrics-exporter-prometheus = { version = "0", default-features = false, features = ["http-listener"] }
-metrics-util = "0"
+metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
+metrics-util = "0.20"
 object_store = { version = "0.14", features = [] }
-openraft = { version = "0", features = ["serde"] }
+openraft = { version = "0.9", features = ["serde"] }
 parking_lot = "0.13"
 postcard = { version = "1", features = ["use-std"] }
 pprof = { version = "0", features = ["flamegraph"] }
