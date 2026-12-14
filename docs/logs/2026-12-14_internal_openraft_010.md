@@ -37,4 +37,12 @@ Things in the current code that the migration must not lose:
 | 5a | **New (found):** the state machine is *transient*. `ReplicatedRaftState` is persisted only in the snapshot blob; `open()` replays log entries `blob.last_applied+1..=last_applied` itself. 0.10 offers openraft-driven replay via `save_committed` + `applied_state`. Who replays? | **Settled (D4): own replay in `open()`.** |
 | 5 | Does the apply fence change with responder-after-durable? | **Settled (D5).** |
 | 6 | New features (pre-vote, leadership transfer, ReadPolicy): adopt now? | **Settled (D7): adopt nothing.** (ReadPolicy unused: no `ensure_linearizable` callers) |
-| 7 | One PR or stacked? | One PR, commits follow the design hierarchy |
+| 7 | One PR or stacked? | One PR, commits follow the design hierarchy (written into design §13/§14; not asked) |
+
+
+## Status (after D12)
+
+Interview complete enough to write the design: `2026-12-14_design_openraft_010.md` (draft, awaiting
+sign-off). Not asked, decided by me and flagged for review in the design: PR shape (§13), the
+`append` shape (callback before return, §5.3), source-file split (§4.1), `Display` of
+`FencedStateWrite` (§7.2). Expected reaction: sign-off with comments on §5.3 and §14 ordering.
