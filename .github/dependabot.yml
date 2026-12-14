@@ -12,12 +12,6 @@ updates:
     directory: /
     patterns: ["*"]
     multi-ecosystem-group: all-dependencies
-    ignore:
-      # 0.10 removed RaftStorage/RaftLogId/CommittedLeaderId and moved RaftNetwork
-      # to openraft-legacy: raft-kit and the zslg storage/network layers need a
-      # deliberate migration. Remove this entry when that lands.
-      - dependency-name: openraft
-        versions: [">=0.10.0"]
 
   - package-ecosystem: github-actions
     directory: /
