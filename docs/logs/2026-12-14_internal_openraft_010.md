@@ -1,0 +1,39 @@
+# Internal model: openraft 0.10
+
+My working model, for the user to check and correct. Updated as we go.
+
+## What I think the problem is
+
+```
+today (0.9)                                  0.10
+─────────────────────────────────────────    ─────────────────────────────────────────
+RocksRaftStorage: RaftStorage (one trait:    RaftLogStorage + RaftLogReader   (log, vote, committed)
+  log + vote + apply + snapshots) via        RaftStateMachine + RaftSnapshotBuilder (apply, snapshots)
+  the Adaptor split                          — the Adaptor and RaftStorage are gone
+zslg-raft-rpc: RaftNetwork (v1)              RaftNetworkV2, or openraft-legacy Adapter around v1
+types: LogId<NodeId>, Vote<NodeId>, …        LogId<CLID>, Vote<LID>, no Default impls
+Raft<C>                                      Raft<C, SM>
+```
+
+Touched crates (by grep): `raft-kit` (facade), `zslg-raft-storage` (~2.5k lines, the heavy one),
+`zslg-raft-rpc` (~200), `zslg-raft-setup`, `zslg-raft-fake`, plus callers of `Raft<…>`
+(`zslg-raft-node`, `zslg-raft-types`, `zslg-consensus-types`). The net stack (`zslg-net-*`) carries
+the RPC types over the wire.
+
+Things in the current code that the migration must not lose:
+- apply is a *value-rejecting fence*: an illegal committed entry is skipped, never an `Err`
+  (an `Err` bricks every node's restart). Multi-slot meta writes are one atomic batch.
+- `limited_get_log_entries` refuses a wholly-purged range so openraft falls back to a snapshot
+  (0.9 would otherwise panic; release profile is `panic = "abort"`). 0.10 changed the log reader API.
+
+## Question queue (highest leverage first) with my expected answers
+
+| # | Question | Expected answer |
+|---|---|---|
+| 1 | Must 0.10 binaries read 0.9 data or talk to 0.9 nodes? | No: nothing deployed, reset state (as nlnr does). ~80% |
+| 2 | Network: port to `RaftNetworkV2` or wrap v1 in `openraft-legacy`? | Port, if snapshots already travel as one blob. Depends on 1 |
+| 3 | Storage shape: one struct implementing both traits, or split log / state machine? | One struct, keeps the atomic meta batch |
+| 4 | Snapshot data: keep the in-memory postcard blob, or move to file/checkpoint? | Keep the blob; size is the open fact |
+| 5 | Does the apply fence change with responder-after-durable? | No semantic change; send responses after the batch |
+| 6 | New features (pre-vote, leadership transfer, ReadPolicy): adopt now? | Keep 0.9 behaviour, adopt nothing |
+| 7 | One PR or stacked? | One PR, commits follow the design hierarchy |
