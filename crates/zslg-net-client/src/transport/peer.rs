@@ -30,6 +30,7 @@ use zslg_log::{Replica, StampedWrite, WriteOutcome};
 use zslg_net::PeerAddr;
 use zslg_net_wire::messages::{
     RpcFrame, RpcRaftFrame, RpcRaftRequest, RpcReplicaFrame, RpcReplicaRequest, RpcRequest,
+    append_result_from_wire,
 };
 /// Per-peer typed transport over [`RpcClient`]. The peer is addressed either by
 /// a registered `NodeId` ([`TcpPeerClient::new`]) or directly by
@@ -219,8 +220,8 @@ impl RaftTransport for TcpPeerClient {
         rpc: raft_kit::raft::AppendEntriesRequest<zslg_raft::TypeConfig>,
     ) -> Result<
         Result<
-            raft_kit::raft::AppendEntriesResponse<zslg_consensus::NodeId>,
-            raft_kit::error::RaftError<zslg_consensus::NodeId>,
+            raft_kit::raft::AppendResult<zslg_raft::TypeConfig>,
+            raft_kit::error::RaftError<zslg_raft::TypeConfig>,
         >,
         zslg_raft::Error,
     > {
@@ -230,7 +231,9 @@ impl RaftTransport for TcpPeerClient {
                 .call_raft(&self.target, RpcRaftRequest::AppendEntries { request: rpc })
                 .await?;
             match frame {
-                RpcRaftFrame::AppendEntries { response } => Ok(response),
+                RpcRaftFrame::AppendEntries { response } => {
+                    Ok(response.map(append_result_from_wire))
+                }
                 other => Err(Error::Net(NetError::Rpc(format!(
                     "unexpected frame on append_entries to {:?}: {other:?}",
                     self.target,
@@ -242,11 +245,11 @@ impl RaftTransport for TcpPeerClient {
     }
     async fn vote(
         &self,
-        rpc: raft_kit::raft::VoteRequest<zslg_consensus::NodeId>,
+        rpc: raft_kit::raft::VoteRequest<zslg_raft::TypeConfig>,
     ) -> Result<
         Result<
-            raft_kit::raft::VoteResponse<zslg_consensus::NodeId>,
-            raft_kit::error::RaftError<zslg_consensus::NodeId>,
+            raft_kit::raft::VoteResponse<zslg_raft::TypeConfig>,
+            raft_kit::error::RaftError<zslg_raft::TypeConfig>,
         >,
         zslg_raft::Error,
     > {
@@ -266,16 +269,14 @@ impl RaftTransport for TcpPeerClient {
         .await
         .map_err(Into::into)
     }
-    async fn install_snapshot(
+    async fn full_snapshot(
         &self,
-        rpc: raft_kit::raft::InstallSnapshotRequest<zslg_raft::TypeConfig>,
+        vote: raft_kit::alias::VoteOf<zslg_raft::TypeConfig>,
+        snapshot: zslg_raft::FullSnapshot,
     ) -> Result<
         Result<
-            raft_kit::raft::InstallSnapshotResponse<zslg_consensus::NodeId>,
-            raft_kit::error::RaftError<
-                zslg_consensus::NodeId,
-                raft_kit::error::InstallSnapshotError,
-            >,
+            raft_kit::raft::SnapshotResponse<zslg_raft::TypeConfig>,
+            raft_kit::error::Fatal<zslg_raft::TypeConfig>,
         >,
         zslg_raft::Error,
     > {
@@ -284,13 +285,17 @@ impl RaftTransport for TcpPeerClient {
                 .rpc_client
                 .call_raft(
                     &self.target,
-                    RpcRaftRequest::InstallSnapshot { request: rpc },
+                    RpcRaftRequest::FullSnapshot {
+                        vote,
+                        meta: snapshot.meta,
+                        data: snapshot.snapshot,
+                    },
                 )
                 .await?;
             match frame {
-                RpcRaftFrame::InstallSnapshot { response } => Ok(response),
+                RpcRaftFrame::FullSnapshot { response } => Ok(response),
                 other => Err(Error::Net(NetError::Rpc(format!(
-                    "unexpected frame on install_snapshot to {:?}: {other:?}",
+                    "unexpected frame on full_snapshot to {:?}: {other:?}",
                     self.target,
                 )))),
             }

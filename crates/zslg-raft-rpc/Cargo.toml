@@ -8,6 +8,7 @@ description = "openraft network factory and peer registration"
 publish = false
 
 [dependencies]
+futures = { workspace = true }
 raft-kit = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tokio-util = { workspace = true }

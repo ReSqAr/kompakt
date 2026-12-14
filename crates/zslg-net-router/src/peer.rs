@@ -19,10 +19,10 @@ use zslg_net::{LivenessProbe, ReplicaClient, Router};
 
 use crossbeam_combinators::Channel;
 use futures::stream::BoxStream;
-use raft_kit::error::{InstallSnapshotError, RaftError};
+use raft_kit::alias::VoteOf;
+use raft_kit::error::{Fatal, RaftError};
 use raft_kit::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
 use std::sync::{Arc, Weak};
 use zslg_consensus::NodeId;
@@ -32,8 +32,8 @@ use zslg_lifecycle_types::LifecycleError;
 use zslg_log::LogIndex;
 use zslg_log::{Replica, StampedWrite, WriteOutcome};
 use zslg_net::PeerAddr;
-use zslg_raft::RaftTransport;
 use zslg_raft::TypeConfig;
+use zslg_raft::{FullSnapshot, RaftTransport};
 
 /// A [`Router`] with an in-process fast-path for `self`: `remote(self_id)` returns
 /// the local composite client; every other node is delegated to an inner
@@ -122,24 +122,22 @@ impl RaftTransport for ErrorTransport {
     async fn append_entries(
         &self,
         _rpc: AppendEntriesRequest<TypeConfig>,
-    ) -> Result<Result<AppendEntriesResponse<NodeId>, RaftError<NodeId>>, zslg_raft::Error> {
+    ) -> Result<Result<AppendResult<TypeConfig>, RaftError<TypeConfig>>, zslg_raft::Error> {
         Err(zslg_raft::Error::Lifecycle(LifecycleError::Shutdown))
     }
 
     async fn vote(
         &self,
-        _rpc: VoteRequest<NodeId>,
-    ) -> Result<Result<VoteResponse<NodeId>, RaftError<NodeId>>, zslg_raft::Error> {
+        _rpc: VoteRequest<TypeConfig>,
+    ) -> Result<Result<VoteResponse<TypeConfig>, RaftError<TypeConfig>>, zslg_raft::Error> {
         Err(zslg_raft::Error::Lifecycle(LifecycleError::Shutdown))
     }
 
-    async fn install_snapshot(
+    async fn full_snapshot(
         &self,
-        _rpc: InstallSnapshotRequest<TypeConfig>,
-    ) -> Result<
-        Result<InstallSnapshotResponse<NodeId>, RaftError<NodeId, InstallSnapshotError>>,
-        zslg_raft::Error,
-    > {
+        _vote: VoteOf<TypeConfig>,
+        _snapshot: FullSnapshot,
+    ) -> Result<Result<SnapshotResponse<TypeConfig>, Fatal<TypeConfig>>, zslg_raft::Error> {
         Err(zslg_raft::Error::Lifecycle(LifecycleError::Shutdown))
     }
 }

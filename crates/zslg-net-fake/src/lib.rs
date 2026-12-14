@@ -59,8 +59,8 @@ impl RaftTransport for ReplicaOnly {
         _rpc: raft_kit::raft::AppendEntriesRequest<zslg_raft::TypeConfig>,
     ) -> Result<
         Result<
-            raft_kit::raft::AppendEntriesResponse<zslg_consensus::NodeId>,
-            raft_kit::error::RaftError<zslg_consensus::NodeId>,
+            raft_kit::raft::AppendResult<zslg_raft::TypeConfig>,
+            raft_kit::error::RaftError<zslg_raft::TypeConfig>,
         >,
         zslg_raft::Error,
     > {
@@ -68,26 +68,24 @@ impl RaftTransport for ReplicaOnly {
     }
     async fn vote(
         &self,
-        _rpc: raft_kit::raft::VoteRequest<zslg_consensus::NodeId>,
+        _rpc: raft_kit::raft::VoteRequest<zslg_raft::TypeConfig>,
     ) -> Result<
         Result<
-            raft_kit::raft::VoteResponse<zslg_consensus::NodeId>,
-            raft_kit::error::RaftError<zslg_consensus::NodeId>,
+            raft_kit::raft::VoteResponse<zslg_raft::TypeConfig>,
+            raft_kit::error::RaftError<zslg_raft::TypeConfig>,
         >,
         zslg_raft::Error,
     > {
         unimplemented!("ReplicaOnly: raft transport not used")
     }
-    async fn install_snapshot(
+    async fn full_snapshot(
         &self,
-        _rpc: raft_kit::raft::InstallSnapshotRequest<zslg_raft::TypeConfig>,
+        _vote: raft_kit::alias::VoteOf<zslg_raft::TypeConfig>,
+        _snapshot: zslg_raft::FullSnapshot,
     ) -> Result<
         Result<
-            raft_kit::raft::InstallSnapshotResponse<zslg_consensus::NodeId>,
-            raft_kit::error::RaftError<
-                zslg_consensus::NodeId,
-                raft_kit::error::InstallSnapshotError,
-            >,
+            raft_kit::raft::SnapshotResponse<zslg_raft::TypeConfig>,
+            raft_kit::error::Fatal<zslg_raft::TypeConfig>,
         >,
         zslg_raft::Error,
     > {
@@ -201,8 +199,8 @@ impl RaftTransport for ProbeOnly {
         _rpc: raft_kit::raft::AppendEntriesRequest<zslg_raft::TypeConfig>,
     ) -> Result<
         Result<
-            raft_kit::raft::AppendEntriesResponse<zslg_consensus::NodeId>,
-            raft_kit::error::RaftError<zslg_consensus::NodeId>,
+            raft_kit::raft::AppendResult<zslg_raft::TypeConfig>,
+            raft_kit::error::RaftError<zslg_raft::TypeConfig>,
         >,
         zslg_raft::Error,
     > {
@@ -210,26 +208,24 @@ impl RaftTransport for ProbeOnly {
     }
     async fn vote(
         &self,
-        _rpc: raft_kit::raft::VoteRequest<zslg_consensus::NodeId>,
+        _rpc: raft_kit::raft::VoteRequest<zslg_raft::TypeConfig>,
     ) -> Result<
         Result<
-            raft_kit::raft::VoteResponse<zslg_consensus::NodeId>,
-            raft_kit::error::RaftError<zslg_consensus::NodeId>,
+            raft_kit::raft::VoteResponse<zslg_raft::TypeConfig>,
+            raft_kit::error::RaftError<zslg_raft::TypeConfig>,
         >,
         zslg_raft::Error,
     > {
         unimplemented!("ProbeOnly: raft transport not used")
     }
-    async fn install_snapshot(
+    async fn full_snapshot(
         &self,
-        _rpc: raft_kit::raft::InstallSnapshotRequest<zslg_raft::TypeConfig>,
+        _vote: raft_kit::alias::VoteOf<zslg_raft::TypeConfig>,
+        _snapshot: zslg_raft::FullSnapshot,
     ) -> Result<
         Result<
-            raft_kit::raft::InstallSnapshotResponse<zslg_consensus::NodeId>,
-            raft_kit::error::RaftError<
-                zslg_consensus::NodeId,
-                raft_kit::error::InstallSnapshotError,
-            >,
+            raft_kit::raft::SnapshotResponse<zslg_raft::TypeConfig>,
+            raft_kit::error::Fatal<zslg_raft::TypeConfig>,
         >,
         zslg_raft::Error,
     > {

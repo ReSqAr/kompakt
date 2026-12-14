@@ -23,9 +23,10 @@ use crate::Error;
 use crate::stream_handler::{run_subscribe, run_write};
 use zslg_net_wire::messages::{
     RpcFrame, RpcRaftFrame, RpcRaftRequest, RpcReplicaFrame, RpcReplicaRequest, RpcRequest,
-    RpcStreamKind,
+    RpcStreamKind, append_result_to_wire,
 };
 use zslg_net_wire::{AsyncFrameSink, AsyncFrameStream};
+use zslg_raft::FullSnapshot;
 
 #[async_trait]
 pub trait RpcHandlers: Send + Sync + 'static {
@@ -133,16 +134,24 @@ impl DispatchHandler {
     ) -> Result<(), Error> {
         let frame = match req {
             RpcRaftRequest::AppendEntries { request } => {
-                let response = self.client.append_entries(request).await?;
+                let response = self
+                    .client
+                    .append_entries(request)
+                    .await?
+                    .map(append_result_to_wire);
                 RpcFrame::Raft(RpcRaftFrame::AppendEntries { response })
             }
             RpcRaftRequest::Vote { request } => {
                 let response = self.client.vote(request).await?;
                 RpcFrame::Raft(RpcRaftFrame::Vote { response })
             }
-            RpcRaftRequest::InstallSnapshot { request } => {
-                let response = self.client.install_snapshot(request).await?;
-                RpcFrame::Raft(RpcRaftFrame::InstallSnapshot { response })
+            RpcRaftRequest::FullSnapshot { vote, meta, data } => {
+                let snapshot = FullSnapshot {
+                    meta,
+                    snapshot: data,
+                };
+                let response = self.client.full_snapshot(vote, snapshot).await?;
+                RpcFrame::Raft(RpcRaftFrame::FullSnapshot { response })
             }
             RpcRaftRequest::AddMember { node_id, peer_addr } => {
                 let outcome = self.client.add_member(node_id, peer_addr).await?;

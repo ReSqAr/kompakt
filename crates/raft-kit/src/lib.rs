@@ -10,6 +10,7 @@
 pub use openraft::{error, log_id, network, raft, storage, testing, type_config, vote};
 
 pub use openraft::declare_raft_types;
+pub use openraft::storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine};
 pub use openraft::type_config::alias;
 pub use openraft::type_config::async_runtime::WatchReceiver;
 pub use openraft::{
@@ -17,4 +18,3 @@ pub use openraft::{
     RaftMetrics, RaftNetworkFactory, RaftNetworkV2, RaftSnapshotBuilder, RaftTypeConfig, Snapshot,
     SnapshotMeta, SnapshotPolicy, StorageError, StoredMembership, TokioRuntime, Vote,
 };
-pub use openraft::storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine};
