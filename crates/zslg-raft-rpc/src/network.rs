@@ -2,27 +2,20 @@
 //! `new_client(target, node)` onto the crate's `Router` — registering the
 //! peer's route lazily, which is how followers learn new members — and
 //! [`Network`] adapts each RPC's transport errors into openraft's `RPCError`.
+use std::future::Future;
 use std::sync::Arc;
-use zslg_net::Router;
-use zslg_raft::RaftTransport;
 
-use raft_kit::RaftNetwork;
-use raft_kit::RaftNetworkFactory;
-use raft_kit::error::InstallSnapshotError;
-use raft_kit::error::RPCError;
-use raft_kit::error::RaftError;
-use raft_kit::error::RemoteError;
-use raft_kit::error::Unreachable;
+use futures::future::{Either, select};
+use raft_kit::alias::{SnapshotOf, VoteOf};
+use raft_kit::error::{RPCError, ReplicationClosed, StreamingError, Unreachable};
 use raft_kit::network::RPCOption;
-use raft_kit::raft::AppendEntriesRequest;
-use raft_kit::raft::AppendEntriesResponse;
-use raft_kit::raft::InstallSnapshotRequest;
-use raft_kit::raft::InstallSnapshotResponse;
-use raft_kit::raft::VoteRequest;
-use raft_kit::raft::VoteResponse;
-
+use raft_kit::raft::{
+    AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
+};
+use raft_kit::{RaftNetworkFactory, RaftNetworkV2};
 use zslg_consensus::NodeId;
-use zslg_raft::{NodeInfo, TypeConfig};
+use zslg_net::Router;
+use zslg_raft::{FullSnapshot, NodeInfo, RaftTransport, TypeConfig};
 
 #[derive(Debug)]
 struct UnreachableMsg(String);
@@ -55,62 +48,73 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
         // This is how followers learn about new members — Raft membership
         // carries PeerAddr { addr, server_name }, and new_client is called
         // before the first RPC to each peer.
-        self.net.register_peer(target, (**node).clone());
+        self.net.register_peer(target, node.0.clone());
         Network {
             transport: self.net.remote(target),
-            target,
         }
     }
 }
 
+/// One peer's connection, as openraft's [`RaftNetworkV2`].
+///
+/// Error mapping: a transport failure is `Unreachable`, and so is a remote
+/// raft error — V2 has no "remote error" variant, and either way the leader's
+/// answer is the same: back off and retry.
 pub struct Network {
     transport: Arc<dyn RaftTransport>,
-    target: NodeId,
 }
 
-impl RaftNetwork<TypeConfig> for Network {
+fn unreachable(what: impl ToString) -> Unreachable<TypeConfig> {
+    Unreachable::new(&UnreachableMsg(what.to_string()))
+}
+
+impl RaftNetworkV2<TypeConfig> for Network {
+    type SnapshotData = Vec<u8>;
+
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
-    ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, NodeInfo, RaftError<NodeId>>> {
+    ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
         match self.transport.append_entries(rpc).await {
-            Err(e) => Err(RPCError::Unreachable(Unreachable::new(&UnreachableMsg(
-                e.to_string(),
-            )))),
-            Ok(Err(e)) => Err(RPCError::RemoteError(RemoteError::new(self.target, e))),
-            Ok(Ok(resp)) => Ok(resp),
-        }
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        rpc: InstallSnapshotRequest<TypeConfig>,
-        _option: RPCOption,
-    ) -> Result<
-        InstallSnapshotResponse<NodeId>,
-        RPCError<NodeId, NodeInfo, RaftError<NodeId, InstallSnapshotError>>,
-    > {
-        match self.transport.install_snapshot(rpc).await {
-            Err(e) => Err(RPCError::Unreachable(Unreachable::new(&UnreachableMsg(
-                e.to_string(),
-            )))),
-            Ok(Err(e)) => Err(RPCError::RemoteError(RemoteError::new(self.target, e))),
+            Err(e) => Err(RPCError::Unreachable(unreachable(e))),
+            Ok(Err(e)) => Err(RPCError::Unreachable(unreachable(e))),
             Ok(Ok(resp)) => Ok(resp),
         }
     }
 
     async fn vote(
         &mut self,
-        rpc: VoteRequest<NodeId>,
+        rpc: VoteRequest<TypeConfig>,
         _option: RPCOption,
-    ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, NodeInfo, RaftError<NodeId>>> {
+    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
         match self.transport.vote(rpc).await {
-            Err(e) => Err(RPCError::Unreachable(Unreachable::new(&UnreachableMsg(
-                e.to_string(),
-            )))),
-            Ok(Err(e)) => Err(RPCError::RemoteError(RemoteError::new(self.target, e))),
+            Err(e) => Err(RPCError::Unreachable(unreachable(e))),
+            Ok(Err(e)) => Err(RPCError::Unreachable(unreachable(e))),
             Ok(Ok(resp)) => Ok(resp),
+        }
+    }
+
+    /// The whole snapshot travels as one frame (bounded by the wire's frame
+    /// cap). `cancel` is raced against the send so a closed replication stream
+    /// does not leave the call hanging on a dead peer.
+    async fn full_snapshot(
+        &mut self,
+        vote: VoteOf<TypeConfig>,
+        snapshot: SnapshotOf<TypeConfig, Vec<u8>>,
+        cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
+        _option: RPCOption,
+    ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
+        let snapshot = FullSnapshot {
+            meta: snapshot.meta,
+            snapshot: snapshot.snapshot,
+        };
+        let send = Box::pin(self.transport.full_snapshot(vote, snapshot));
+        match select(send, Box::pin(cancel)).await {
+            Either::Left((Ok(Ok(resp)), _)) => Ok(resp),
+            Either::Left((Ok(Err(e)), _)) => Err(StreamingError::Unreachable(unreachable(e))),
+            Either::Left((Err(e), _)) => Err(StreamingError::Unreachable(unreachable(e))),
+            Either::Right((closed, _)) => Err(StreamingError::Closed(closed)),
         }
     }
 }

@@ -24,6 +24,7 @@
 //!
 //! See `docs/LIVENESS_REVIEW.md` §2.
 
+use raft_kit::WatchReceiver as _;
 use std::sync::Arc;
 use std::time::Duration;
 use zslg_net::{PeersWatcher, Router};
@@ -62,7 +63,7 @@ pub(crate) struct NodeView(pub Arc<dyn ClusterBootstrap>);
 impl MembershipView for NodeView {
     fn is_settled(&self, self_node_id: NodeId) -> bool {
         let metrics = self.0.metrics();
-        let m = metrics.borrow();
+        let m = metrics.borrow_watched();
         m.current_leader.is_some()
             && m.membership_config
                 .membership()

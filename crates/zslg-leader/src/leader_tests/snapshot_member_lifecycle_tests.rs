@@ -25,6 +25,7 @@ use object_store::memory::InMemory;
 use parking_lot::Mutex as SyncMutex;
 use tempfile::TempDir;
 
+use raft_kit::WatchReceiver as _;
 use zslg_consensus::NodeId;
 use zslg_consensus::RaftStateHandle;
 use zslg_consensus::ReplicatedRaftState;
@@ -387,7 +388,7 @@ async fn full_lifecycle_bootstrap_snapshot_churn_failure() {
 
     let current_replicas = leader_raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .membership_config
         .membership()
         .voter_ids()

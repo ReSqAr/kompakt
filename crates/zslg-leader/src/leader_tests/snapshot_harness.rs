@@ -14,7 +14,7 @@ use zslg_leader_snapshot::create::SnapshotResult;
 use zslg_learner::LocalStore;
 use zslg_learner::StableLog;
 use zslg_object_store::{RemoteSnapshotStore, SnapshotStoreConfig};
-use zslg_raft::Raft;
+use zslg_raft_setup::Raft;
 
 pub(crate) struct SnapshotHarness {
     pub(crate) _dir: tempfile::TempDir,

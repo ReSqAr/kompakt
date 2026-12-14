@@ -7,9 +7,6 @@
 //! fatal storage fault on an already-committed entry (see `raft_storage`'s
 //! header). The proposing leader maps a rejection to a normal `Err`; followers
 //! and the recovery replay skip the entry without applying it.
-use std::io::Cursor;
-
-use raft_kit::Entry;
 use raft_kit::TokioRuntime;
 use serde::{Deserialize, Serialize};
 use zslg_consensus_types::{RaftGeneration, RaftStateError, ReplicatedRaftState};
@@ -22,6 +19,20 @@ use zslg_node_types::NodeId;
 pub struct FencedStateWrite {
     pub expected_generation: RaftGeneration,
     pub state: ReplicatedRaftState,
+}
+
+/// openraft requires `Display` for log lines; a one-line summary, never the
+/// whole manifest.
+impl std::fmt::Display for FencedStateWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "FencedStateWrite{{expected_generation: {:?}, manifest_len: {}, hlc_cutoff: {:?}}}",
+            self.expected_generation,
+            self.state.manifest.len(),
+            self.state.hlc_cutoff,
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,37 +51,38 @@ pub enum RaftResponse {
 }
 
 /// Thin wrapper around [`PeerAddr`] for use as the openraft `Node` type.
-/// Uses `Option` so the default is simply `None` — no garbage address.
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct NodeInfo(pub Option<PeerAddr>);
+pub struct NodeInfo(pub PeerAddr);
 
 impl std::ops::Deref for NodeInfo {
     type Target = PeerAddr;
 
     fn deref(&self) -> &PeerAddr {
-        #[allow(
-            clippy::expect_used,
-            reason = "Default is only used by openraft internals"
-        )]
-        self.0
-            .as_ref()
-            .expect("NodeInfo always contains a PeerAddr")
+        &self.0
+    }
+}
+
+/// openraft's storage test suite builds memberships from defaulted nodes.
+#[cfg(feature = "testing")]
+impl Default for NodeInfo {
+    fn default() -> Self {
+        Self(PeerAddr {
+            addr: zslg_net_types::HostPort::new("placeholder", 0),
+            server_name: zslg_net_types::ServerName::from("placeholder"),
+        })
     }
 }
 
 impl From<PeerAddr> for NodeInfo {
     fn from(peer_addr: PeerAddr) -> Self {
-        Self(Some(peer_addr))
+        Self(peer_addr)
     }
 }
 
 impl std::fmt::Display for NodeInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.0 {
-            Some(pa) => std::fmt::Display::fmt(pa, f),
-            None => f.write_str("(none)"),
-        }
+        std::fmt::Display::fmt(&self.0, f)
     }
 }
 
@@ -80,12 +92,8 @@ raft_kit::declare_raft_types!(
         R            = RaftResponse,
         NodeId       = NodeId,
         Node         = NodeInfo,
-        Entry        = Entry<TypeConfig>,
-        SnapshotData = Cursor<Vec<u8>>,
         AsyncRuntime = TokioRuntime,
 );
-
-pub type Raft = raft_kit::Raft<TypeConfig>;
 
 /// The membership map for `members`, each with its dial address.
 #[must_use]

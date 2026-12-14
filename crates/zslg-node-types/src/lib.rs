@@ -42,6 +42,14 @@ impl NodeId {
     }
 }
 
+/// openraft's storage test suite names nodes by number.
+#[cfg(feature = "testing")]
+impl From<u64> for NodeId {
+    fn from(n: u64) -> Self {
+        Self(Uuid::from_u128(u128::from(n)))
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,

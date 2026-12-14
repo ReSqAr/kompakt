@@ -151,7 +151,7 @@ pub(crate) fn config_for(
     // never timed out by its own followers.
     //
     // Be aware this knob has a second job the ratio does not account for.
-    // openraft 0.9.24 also spends `heartbeat_interval` as the **hard deadline
+    // openraft 0.9.24 (not re-measured on 0.10) also spends `heartbeat_interval` as the **hard deadline
     // of every AppendEntries RPC** (`replication/mod.rs`), so `/ 4` sets a
     // network+fsync budget as a side effect of choosing a cadence — 15 ms at
     // the `Stressed` floor of 60, 37 ms at 150. The two roles pull opposite

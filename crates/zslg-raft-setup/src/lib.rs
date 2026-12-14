@@ -23,7 +23,6 @@ pub mod testing;
 
 use std::sync::Arc;
 
-use raft_kit::storage::Adaptor;
 use rocksdb_kit::Storage;
 use shutdown::Shutdown;
 use zslg_consensus::{MembershipGate, NodeId, RaftStateHandle, ToRaft};
@@ -33,7 +32,15 @@ use zslg_raft_rpc::{NetworkFactory, PeerRegistrationWatcher};
 use zslg_raft_state::RaftStatePublisher;
 use zslg_raft_storage::RocksRaftStorage;
 
-pub use zslg_raft_node::RaftNode;
+/// The openraft instance of this workspace: one `RocksRaftStorage` handle is
+/// both its log store and its state machine.
+pub type Raft = raft_kit::Raft<zslg_raft::TypeConfig, RocksRaftStorage>;
+
+/// The node wrapper over [`Raft`]. `zslg-raft-node` is generic over the state
+/// machine because implementation crates cannot name each other; this alias is
+/// where the one real storage is chosen.
+pub type RaftNode = zslg_raft_node::RaftNode<RocksRaftStorage>;
+
 pub use zslg_raft_startup::{RaftStartupConfig, run_raft_startup};
 
 pub async fn setup_raft<E>(
@@ -49,15 +56,14 @@ where
 {
     let raft_storage = RocksRaftStorage::open(raft_state.clone(), storage).await?;
     let has_local_state = raft_storage.has_durable_state().await?;
-    let (log_store, state_handle): (Adaptor<_, _>, Adaptor<_, _>) = raft_storage.into_adaptor();
     let network_factory = NetworkFactory::new(router.clone());
     let raft_config = config.to_openraft()?;
-    let raw_raft = raft_kit::Raft::new(
+    let raw_raft = Raft::new(
         config.node_id,
         Arc::new(raft_config),
         network_factory,
-        log_store,
-        state_handle,
+        raft_storage.clone(),
+        raft_storage,
     )
     .await
     .to_raft("Raft::new")?;

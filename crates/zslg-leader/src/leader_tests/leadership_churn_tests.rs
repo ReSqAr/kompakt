@@ -31,7 +31,7 @@ use crossbeam_combinators::testing::ChannelTestExt as _;
 /// the current generation must succeed and cover all the data — the
 /// CLAUDE.md §12 "leader retries the next snapshot tick" story, end to end.
 ///
-/// Note on elections: openraft 0.9 rejects vote requests while the current
+/// Note on elections: openraft rejects vote requests while the current
 /// leader's lease (= election_timeout_max) is fresh, so leadership is moved
 /// by isolating the incumbent via `zslg_raft_setup::testing::Partition`, then triggering
 /// elections on the successor until the reachable nodes follow it.
@@ -47,6 +47,7 @@ use tokio::sync::Notify;
 use tokio::sync::watch;
 use zslg_snapshot::CompressionLevel;
 
+use raft_kit::WatchReceiver as _;
 use zslg_consensus::NodeId;
 use zslg_consensus::ReplicaMembership;
 use zslg_consensus::ReplicatedRaftState;
@@ -378,7 +379,7 @@ async fn force_leader(nodes: &BTreeMap<NodeId, TestNode>, target: NodeId, observ
     loop {
         // Skip the trigger if `target` already leads — no point deposing it.
         if target_raft.current_leader().await != Some(target) {
-            let _ = target_raft.trigger().elect().await;
+            let _ = target_raft.trigger().elect(false).await;
         }
         let next_trigger = tokio::time::Instant::now()
             .checked_add(TRIGGER_INTERVAL)
@@ -402,7 +403,7 @@ async fn force_leader(nodes: &BTreeMap<NodeId, TestNode>, target: NodeId, observ
                 let leader = nodes.get(id).expect("observer").raft.current_leader().await;
                 seen.push(format!("{id:?} follows {leader:?}"));
             }
-            let term = target_raft.metrics().borrow().current_term;
+            let term = target_raft.metrics().borrow_watched().current_term;
             panic!(
                 "could not elect {target:?} within deadline (target term {term}): {}",
                 seen.join(", "),

@@ -14,6 +14,11 @@ zslg-consensus-types = { workspace = true }
 zslg-net-types = { workspace = true }
 zslg-node-types = { workspace = true }
 
+[features]
+# `Default for NodeInfo` (a placeholder address), which openraft's storage test
+# suite needs to build memberships.
+testing = []
+
 [lints]
 workspace = true
 
