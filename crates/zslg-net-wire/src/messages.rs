@@ -209,13 +209,11 @@ pub struct WriteStreamResponse {
 pub type WireAppendResult = Result<Option<LogIdOf<TypeConfig>>, StreamAppendError<TypeConfig>>;
 
 /// `AppendResult` → its wire form (drops the conflict hint).
-#[must_use]
 pub fn append_result_to_wire(result: AppendResult<TypeConfig>) -> WireAppendResult {
     result.map_err(StreamAppendError::from)
 }
 
 /// The wire form → `AppendResult` (a conflict arrives without a hint).
-#[must_use]
 pub fn append_result_from_wire(result: WireAppendResult) -> AppendResult<TypeConfig> {
     result.map_err(AppendError::from)
 }
