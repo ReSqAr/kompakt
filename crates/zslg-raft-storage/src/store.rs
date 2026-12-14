@@ -83,12 +83,22 @@ pub const RAFT_META_CF: ColumnFamily = ColumnFamily::new("raft_meta");
 )]
 mod tests;
 
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    reason = "test code"
+)]
+mod suite_tests;
+
 mod fence;
 mod keys;
 mod log_reader;
 mod log_scan;
-mod meta;
 mod log_storage;
+mod meta;
 mod snapshot_builder;
 mod state_machine;
 
@@ -167,9 +177,9 @@ impl RocksRaftStorage {
                 let payload =
                     postcard::from_bytes::<SnapshotPayload>(&stored.data).map_err(|e| {
                         Error::Log(LogError::Storage(format!(
-                            "corrupt raft snapshot blob (last_log_id {id}): {e}; \
+                            "corrupt raft snapshot blob (last_log_id {id:?}): {e}; \
                          refusing to start — wipe state and rejoin as a new node",
-                            id = format!("{:?}", stored.meta.last_log_id)
+                            id = stored.meta.last_log_id
                         )))
                     })?;
                 blob_last_applied = payload.last_applied.map(|id| id.index);
@@ -177,8 +187,7 @@ impl RocksRaftStorage {
                 restored.generation = payload.generation;
                 raft_state.replace(restored);
             }
-            if let Some(last_applied_id) =
-                read_meta::<LogId>(&storage, RaftMetaSlot::LastApplied)?
+            if let Some(last_applied_id) = read_meta::<LogId>(&storage, RaftMetaSlot::LastApplied)?
             {
                 let lower = blob_last_applied
                     .map(RaftLogIndex::from)

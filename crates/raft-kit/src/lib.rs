@@ -15,6 +15,6 @@ pub use openraft::type_config::async_runtime::WatchReceiver;
 pub use openraft::{
     Config, Entry, EntryPayload, LogId, LogState, Membership, OptionalSend, Raft, RaftLogReader,
     RaftMetrics, RaftNetworkFactory, RaftNetworkV2, RaftSnapshotBuilder, RaftTypeConfig, Snapshot,
-    SnapshotMeta, SnapshotPolicy, StoredMembership, TokioRuntime, Vote,
+    SnapshotMeta, SnapshotPolicy, StorageError, StoredMembership, TokioRuntime, Vote,
 };
 pub use openraft::storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine};

@@ -31,13 +31,11 @@ impl RaftLogStorage<TypeConfig> for RocksRaftStorage {
             let inner = inner.lock();
             let last_purged_log_id =
                 read_meta::<LogId>(&inner.storage, RaftMetaSlot::LastPurged).map_err(io_err)?;
-            let floor = last_purged_log_id
-                .as_ref()
-                .map(|id| RaftLogIndex::from(id.index));
+            let floor = last_purged_log_id.map(|id| RaftLogIndex::from(id.index));
             // The newest *stored* key may sit in the purged zone, so the newest
             // live entry needs the backwards walk in `newest_live_entry`.
             let last_log_id = newest_live_entry(&inner.storage, floor).map_err(io_err)?;
-            let last_log_id = last_log_id.or_else(|| last_purged_log_id.clone());
+            let last_log_id = last_log_id.or(last_purged_log_id);
             Ok(LogState {
                 last_purged_log_id,
                 last_log_id,
@@ -53,7 +51,7 @@ impl RaftLogStorage<TypeConfig> for RocksRaftStorage {
     }
 
     async fn save_vote(&mut self, vote: &Vote) -> Result<(), std::io::Error> {
-        let vote = vote.clone();
+        let vote = *vote;
         let inner = self.inner.clone();
         blocking(move || {
             let inner = inner.lock();
@@ -151,7 +149,7 @@ impl RaftLogStorage<TypeConfig> for RocksRaftStorage {
             // Guarded on monotonicity: openraft should not call this backwards,
             // and a lowered floor would be a floor regression rather than a
             // no-op.
-            if current.as_ref().is_none_or(|p| *p < log_id) {
+            if current.is_none_or(|p| p < log_id) {
                 let meta_cf = inner.storage.cf(RAFT_META_CF).map_err(io_err)?;
                 let log_cf = inner.storage.cf(RAFT_LOG_CF).map_err(io_err)?;
                 let mut batch = Batch::new();
@@ -175,9 +173,8 @@ impl RaftLogStorage<TypeConfig> for RocksRaftStorage {
             }
             // The purge span is dense (indices gapless above the previous
             // floor), so the count is pure arithmetic.
-            let prev_floor = current
-                .as_ref()
-                .map_or(RaftLogIndex::ZERO, |p| RaftLogIndex::from(p.index).next());
+            let prev_floor =
+                current.map_or(RaftLogIndex::ZERO, |p| RaftLogIndex::from(p.index).next());
             let purged = RaftLogIndex::from(log_id.index)
                 .next()
                 .raw()

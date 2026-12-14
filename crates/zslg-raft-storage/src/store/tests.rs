@@ -2,12 +2,11 @@ use super::fence::evaluate_fence;
 use super::keys::{META_KEY_WIDTH, encode_log_rank};
 use super::*;
 use futures::stream;
-use raft_kit::vote::RaftLeaderId as _;
 use raft_kit::{
     IOFlushed, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine, alias,
 };
-use zslg_consensus::NodeId;
 use rocksdb_kit::Batch;
+use zslg_consensus::NodeId;
 use zslg_consensus::RaftStateError;
 use zslg_consensus::{
     ReplicaMembership, validate_cutoff_advance, validate_replicated_state, validate_transition,
@@ -16,7 +15,7 @@ use zslg_raft::RaftResponse;
 use zslg_snapshot::SnapshotMetadata;
 
 /// A [`Storage`] carrying just this store's two column families.
-fn open_test_storage(dir: &std::path::Path) -> Result<Arc<Storage>, Error> {
+pub(super) fn open_test_storage(dir: &std::path::Path) -> Result<Arc<Storage>, Error> {
     let cfs = raft_cf_specs();
     Ok(Storage::open(
         dir,
@@ -27,7 +26,7 @@ fn open_test_storage(dir: &std::path::Path) -> Result<Arc<Storage>, Error> {
 
 type Leader = alias::CommittedLeaderIdOf<TypeConfig>;
 
-fn leader(term: u64, node: NodeId) -> Leader {
+pub(super) fn leader(term: u64, node: NodeId) -> Leader {
     <alias::LeaderIdOf<TypeConfig> as raft_kit::vote::RaftLeaderId>::new(term, node)
 }
 
@@ -42,7 +41,7 @@ async fn apply_entries(s: &mut RocksRaftStorage, entries: &[Entry]) {
     s.apply(stream::iter(items)).await.expect("apply");
 }
 
-fn nid(byte: u8) -> NodeId {
+pub(super) fn nid(byte: u8) -> NodeId {
     let mut bytes = [0u8; 16];
     bytes[15] = byte;
     NodeId::from_uuid(uuid::Uuid::from_bytes(bytes))
@@ -86,9 +85,7 @@ async fn append_and_purge_round_trip() {
     let state = s.get_log_state().await.expect("state");
     assert_eq!(state.last_log_id.expect("last").index, 5);
 
-    s.purge(LogId::new(leader, 3))
-        .await
-        .expect("purge");
+    s.purge(LogId::new(leader, 3)).await.expect("purge");
     let state = s.get_log_state().await.expect("state2");
     assert_eq!(state.last_purged_log_id.expect("purged").index, 3);
     let kept: Vec<Entry> = s.try_get_log_entries(1..=10).await.expect("range");
@@ -136,9 +133,7 @@ async fn purged_range_is_refused_by_limited_read_and_empty_for_plain_read() {
     // follower is still owed [5, 10). With max_in_snapshot_log_to_keep = 10
     // and a 20k writes/s burst, a follower falls this far behind in well
     // under a millisecond.
-    s.purge(LogId::new(leader, 15))
-        .await
-        .expect("purge");
+    s.purge(LogId::new(leader, 15)).await.expect("purge");
 
     // `try_get_log_entries` still answers with silence — legal, documented,
     // and what its non-replication callers expect.
@@ -167,8 +162,7 @@ async fn purged_range_is_refused_by_limited_read_and_empty_for_plain_read() {
     // methods: the survivors answer, and openraft tolerates a short read
     // (`logs.len() <= end - start`). Failing this case would break normal
     // catch-up replication, which is the thing the fix must not do.
-    let straddling: Vec<Entry> =
-        s.try_get_log_entries(10u64..20u64).await.expect("straddle");
+    let straddling: Vec<Entry> = s.try_get_log_entries(10u64..20u64).await.expect("straddle");
     let indices: Vec<u64> = straddling.iter().map(|e| e.log_id.index).collect();
     assert_eq!(
         indices,
@@ -228,21 +222,20 @@ async fn has_durable_state_detects_vote_or_log() {
 
 /// Open (or reopen) raft storage rooted at `path` with the given state
 /// handle.
-async fn storage_at(path: &std::path::Path, raft_state: RaftStateHandle) -> RocksRaftStorage {
+pub(super) async fn storage_at(
+    path: &std::path::Path,
+    raft_state: RaftStateHandle,
+) -> RocksRaftStorage {
     RocksRaftStorage::open(raft_state, open_test_storage(path).expect("open storage"))
         .await
         .expect("open raft storage")
 }
 
-fn normal_entry(
-    idx: u64,
-    leader: Leader,
-    replicas: &[NodeId],
-) -> Entry {
+fn normal_entry(idx: u64, leader: Leader, replicas: &[NodeId]) -> Entry {
     fenced_entry(idx, RaftGeneration::ZERO, leader, replicas)
 }
 
-fn fenced_entry(
+pub(super) fn fenced_entry(
     idx: u64,
     expected_generation: RaftGeneration,
     leader: Leader,
@@ -279,7 +272,7 @@ fn snapshot_meta(start: u64, end: u64) -> SnapshotMetadata {
 
 /// A fenced entry whose manifest is malformed (starts at index 5, not 0),
 /// used to prove the fence rejects it as a *value* — never a fatal `Err`.
-fn malformed_manifest_entry(
+pub(super) fn malformed_manifest_entry(
     idx: u64,
     expected_generation: RaftGeneration,
     leader: Leader,
@@ -822,6 +815,87 @@ async fn truncate_after_removes_the_tail() {
 }
 
 #[tokio::test]
+async fn truncate_after_none_removes_the_whole_log() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut s = storage_at(&dir.path().join("r.db"), RaftStateHandle::new()).await;
+    let leader = leader(1, nid(1));
+    let entries: Vec<Entry> = (1u64..=3)
+        .map(|i| Entry {
+            log_id: LogId::new(leader, i),
+            payload: EntryPayload::Blank,
+        })
+        .collect();
+    append(&mut s, entries).await;
+
+    s.truncate_after(None).await.expect("truncate");
+    let kept: Vec<Entry> = s.try_get_log_entries(0..10).await.expect("range");
+    assert!(kept.is_empty());
+}
+
+/// An empty drain is a no-op: nothing written, nothing published.
+#[tokio::test]
+async fn apply_of_an_empty_stream_changes_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let raft_state = RaftStateHandle::new();
+    let mut s = storage_at(&dir.path().join("r.db"), raft_state.clone()).await;
+    apply_entries(&mut s, &[]).await;
+    let (applied, _) = s.applied_state().await.expect("applied");
+    assert_eq!(applied, None);
+    assert_eq!(raft_state.snapshot().generation, RaftGeneration::ZERO);
+}
+
+/// openraft asks for a builder with `force = true` when it must rebuild the
+/// snapshot at startup (the log lost entries below `last_applied`); `None`
+/// there would be a startup failure.
+#[tokio::test]
+async fn forced_snapshot_builder_is_always_available() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut s = storage_at(&dir.path().join("r.db"), RaftStateHandle::new()).await;
+    assert!(s.try_create_snapshot_builder(true).await.is_some());
+}
+
+/// The restart contract (D4): `applied_state()` after a reopen is the true
+/// last applied entry — also when it is *ahead* of the stored snapshot — so
+/// openraft's `restore_from_snapshot` (snapshot-ahead-only) has nothing to do
+/// and the replayed state equals the live one.
+#[tokio::test]
+async fn reopen_reports_the_true_applied_state_beyond_the_snapshot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("r.db");
+    let leader = leader(1, nid(1));
+    let entries = vec![
+        fenced_entry(1, RaftGeneration::ZERO, leader, &[nid(1)]),
+        fenced_entry(2, RaftGeneration(1), leader, &[nid(1)]),
+        fenced_entry(3, RaftGeneration(2), leader, &[nid(1)]),
+    ];
+    let live_state = {
+        let raft_state = RaftStateHandle::new();
+        let mut s = storage_at(&path, raft_state.clone()).await;
+        append(&mut s, entries.clone()).await;
+        // The snapshot covers entries 1..=2 only; entry 3 is applied after it.
+        apply_entries(&mut s, &entries[..2]).await;
+        s.build_snapshot().await.expect("build");
+        apply_entries(&mut s, &entries[2..]).await;
+        raft_state.snapshot()
+    };
+    let restored = RaftStateHandle::new();
+    let mut s = storage_at(&path, restored.clone()).await;
+    let (applied, _) = s.applied_state().await.expect("applied");
+    assert_eq!(applied.map(|id| id.index), Some(3), "not the snapshot's 2");
+    let current = s
+        .get_current_snapshot()
+        .await
+        .expect("snapshot")
+        .expect("some");
+    assert_eq!(current.meta.last_log_id.map(|id| id.index), Some(2));
+    assert_eq!(restored.snapshot().generation, live_state.generation);
+    assert_eq!(
+        restored.snapshot().manifest_state.hlc_cutoff,
+        live_state.manifest_state.hlc_cutoff
+    );
+}
+
+#[tokio::test]
 async fn apply_normal_entry_updates_raft_state() {
     let dir = tempfile::tempdir().expect("tempdir");
     let raft_state = RaftStateHandle::new();
@@ -868,6 +942,34 @@ async fn snapshot_build_install_roundtrip() {
 
     // Installed snapshot restores the replica set into the fresh handle.
     assert_eq!(fresh_state.snapshot().replica.current().len(), 2);
+}
+
+/// Regression found by openraft's suite: installing a snapshot must leave
+/// `last_applied` readable by `applied_state()`, also after a reopen.
+#[tokio::test]
+async fn installed_snapshot_sets_applied_state_across_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let leader = leader(1, nid(1));
+    let mut source = storage_at(&dir.path().join("a.db"), RaftStateHandle::new()).await;
+    apply_entries(&mut source, &[normal_entry(7, leader, &[nid(1), nid(2)])]).await;
+    let snapshot = source.build_snapshot().await.expect("build");
+
+    let path = dir.path().join("b.db");
+    {
+        let mut target = storage_at(&path, RaftStateHandle::new()).await;
+        target
+            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .expect("install");
+        let (applied, _) = target.applied_state().await.expect("applied");
+        assert_eq!(applied.map(|id| id.index), Some(7));
+    }
+    let mut reopened = storage_at(&path, RaftStateHandle::new()).await;
+    let (applied, _) = reopened
+        .applied_state()
+        .await
+        .expect("applied after reopen");
+    assert_eq!(applied.map(|id| id.index), Some(7));
 }
 
 #[tokio::test]

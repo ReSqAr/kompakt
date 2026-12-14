@@ -5,8 +5,8 @@ use super::{
     StoredMembership, TypeConfig, Vote, put_meta,
 };
 use rocksdb_kit::Batch;
-use zslg_consensus::ToRaft as _;
 use zslg_consensus::NodeId;
+use zslg_consensus::ToRaft as _;
 use zslg_net::{HostPort, PeerAddr, ServerName};
 use zslg_raft::NodeInfo;
 

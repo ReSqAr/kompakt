@@ -36,7 +36,7 @@ impl RaftSnapshotBuilder<TypeConfig> for RocksRaftStorage {
             let generation = apply.snapshot().generation;
 
             let payload = SnapshotPayload {
-                last_applied: last_applied.clone(),
+                last_applied,
                 last_membership: last_membership.clone(),
                 apply,
                 generation,

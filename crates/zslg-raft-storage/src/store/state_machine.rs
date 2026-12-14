@@ -32,7 +32,7 @@ use zslg_raft::{FullSnapshot, RaftResponse, TypeConfig};
 use super::fence::evaluate_fence;
 use super::{
     Entry, LogId, RAFT_META_CF, RaftMetaSlot, RocksRaftStorage, SnapshotMeta, SnapshotPayload,
-    StoredMembership, StoredSnapshot, blocking, io_err, put_meta, read_meta,
+    StoredMembership, StoredSnapshot, blocking, encode_meta_key, io_err, put_meta, read_meta,
 };
 // SUPER
 
@@ -40,9 +40,7 @@ impl RaftStateMachine<TypeConfig> for RocksRaftStorage {
     type SnapshotData = Vec<u8>;
     type SnapshotBuilder = Self;
 
-    async fn applied_state(
-        &mut self,
-    ) -> Result<(Option<LogId>, StoredMembership), std::io::Error> {
+    async fn applied_state(&mut self) -> Result<(Option<LogId>, StoredMembership), std::io::Error> {
         let inner = self.inner.clone();
         blocking(move || {
             let inner = inner.lock();
@@ -94,7 +92,7 @@ impl RaftStateMachine<TypeConfig> for RocksRaftStorage {
             let mut last_applied: Option<LogId> = None;
             let mut last_membership: Option<StoredMembership> = None;
             for entry in &entries {
-                last_applied = Some(entry.log_id.clone());
+                last_applied = Some(entry.log_id);
                 let response = match &entry.payload {
                     EntryPayload::Blank => RaftResponse::Applied,
                     EntryPayload::Normal(write) => {
@@ -115,7 +113,7 @@ impl RaftStateMachine<TypeConfig> for RocksRaftStorage {
                     }
                     EntryPayload::Membership(m) => {
                         last_membership =
-                            Some(StoredMembership::new(Some(entry.log_id.clone()), m.clone()));
+                            Some(StoredMembership::new(Some(entry.log_id), m.clone()));
                         RaftResponse::Applied
                     }
                 };
@@ -140,7 +138,9 @@ impl RaftStateMachine<TypeConfig> for RocksRaftStorage {
 
         metrics::raft_applied_log_index(u64::from(last_index));
         for (state, generation) in staged {
-            raft_state.apply_replicated(state, generation).map_err(io_err)?;
+            raft_state
+                .apply_replicated(state, generation)
+                .map_err(io_err)?;
         }
         for (response, responder) in responses.into_iter().zip(responders) {
             if let Some(responder) = responder {
@@ -174,13 +174,15 @@ impl RaftStateMachine<TypeConfig> for RocksRaftStorage {
             // One atomic meta batch: applied + membership + blob land together.
             let cf = inner.storage.cf(RAFT_META_CF).map_err(io_err)?;
             let mut batch = Batch::new();
-            put_meta(
-                &mut batch,
-                &cf,
-                RaftMetaSlot::LastApplied,
-                &payload.last_applied,
-            )
-            .map_err(io_err)?;
+            // The slot holds a bare `LogId`, never an `Option` (an `Option`
+            // would not read back as a `LogId`), so an empty snapshot clears it.
+            match &payload.last_applied {
+                Some(applied) => {
+                    put_meta(&mut batch, &cf, RaftMetaSlot::LastApplied, applied)
+                        .map_err(io_err)?;
+                }
+                None => batch.delete(&cf, encode_meta_key(RaftMetaSlot::LastApplied)),
+            }
             put_meta(
                 &mut batch,
                 &cf,
@@ -204,9 +206,7 @@ impl RaftStateMachine<TypeConfig> for RocksRaftStorage {
         Ok(())
     }
 
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> Result<Option<FullSnapshot>, std::io::Error> {
+    async fn get_current_snapshot(&mut self) -> Result<Option<FullSnapshot>, std::io::Error> {
         let inner = self.inner.clone();
         blocking(move || {
             let inner = inner.lock();
