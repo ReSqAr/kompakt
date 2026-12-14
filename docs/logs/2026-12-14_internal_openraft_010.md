@@ -36,5 +36,5 @@ Things in the current code that the migration must not lose:
 | 4 | Snapshot data: keep the in-memory postcard blob, or move to file/checkpoint? | **Settled (D3): `Vec<u8>` blob.** Fact found: payload is cluster metadata only (membership + `Vec<SnapshotMetadata>` of 5 small fields), no bulk data |
 | 5a | **New (found):** the state machine is *transient*. `ReplicatedRaftState` is persisted only in the snapshot blob; `open()` replays log entries `blob.last_applied+1..=last_applied` itself. 0.10 offers openraft-driven replay via `save_committed` + `applied_state`. Who replays? | **Settled (D4): own replay in `open()`.** |
 | 5 | Does the apply fence change with responder-after-durable? | **Settled (D5).** |
-| 6 | New features (pre-vote, leadership transfer, ReadPolicy): adopt now? | Keep 0.9 behaviour, adopt nothing |
+| 6 | New features (pre-vote, leadership transfer, ReadPolicy): adopt now? | **Settled (D7): adopt nothing.** (ReadPolicy unused: no `ensure_linearizable` callers) |
 | 7 | One PR or stacked? | One PR, commits follow the design hierarchy |
