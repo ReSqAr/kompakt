@@ -136,6 +136,14 @@ impl VoterEvictionJob {
         // either affirmatively dropped us or become unreachable, the remaining
         // in-flight probes cannot change the answer, so we do not wait on them.
         let voters = self.leadership.voter_ids();
+        // Already removed: nothing left to do, and re-issuing the removal would
+        // be harmful. openraft appends a fresh membership entry for every
+        // `change_membership`, even an identical one, and its removed-leader
+        // step-down timer restarts on each new removing config — retried every
+        // poll tick, the leader would never get to step down.
+        if !voters.contains(&self.self_node_id) {
+            return;
+        }
         let probed: Vec<NodeId> = self
             .leadership
             .voter_server_names()
