@@ -34,7 +34,7 @@ Things in the current code that the migration must not lose:
 | 2 | Network: port to `RaftNetworkV2` or wrap v1 in `openraft-legacy`? | **Settled by D1: port.** Open detail: snapshot transfer size |
 | 3 | Storage shape: one struct implementing both traits, or split log / state machine? | **Settled (D2): one handle.** |
 | 4 | Snapshot data: keep the in-memory postcard blob, or move to file/checkpoint? | **Settled (D3): `Vec<u8>` blob.** Fact found: payload is cluster metadata only (membership + `Vec<SnapshotMetadata>` of 5 small fields), no bulk data |
-| 5a | **New (found):** the state machine is *transient*. `ReplicatedRaftState` is persisted only in the snapshot blob; `open()` replays log entries `blob.last_applied+1..=last_applied` itself. 0.10 offers openraft-driven replay via `save_committed` + `applied_state`. Who replays? | Keep own replay in `open()`: one code path, shares `apply_normal_fenced` |
+| 5a | **New (found):** the state machine is *transient*. `ReplicatedRaftState` is persisted only in the snapshot blob; `open()` replays log entries `blob.last_applied+1..=last_applied` itself. 0.10 offers openraft-driven replay via `save_committed` + `applied_state`. Who replays? | **Settled (D4): own replay in `open()`.** |
 | 5 | Does the apply fence change with responder-after-durable? | No semantic change; send responses after the batch |
 | 6 | New features (pre-vote, leadership transfer, ReadPolicy): adopt now? | Keep 0.9 behaviour, adopt nothing |
 | 7 | One PR or stacked? | One PR, commits follow the design hierarchy |
