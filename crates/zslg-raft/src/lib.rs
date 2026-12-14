@@ -16,8 +16,8 @@ mod raft_transport;
 
 pub use cluster_bootstrap::ClusterBootstrap;
 pub use raft_consensus::RaftConsensus;
-pub use raft_metrics::RaftMetricsSource;
-pub use raft_transport::RaftTransport;
+pub use raft_metrics::{MetricsReceiver, RaftMetricsSource};
+pub use raft_transport::{FullSnapshot, RaftTransport};
 
 error_union! {
     /// What the ports of this crate can fail with. All seven leaves: the
@@ -40,5 +40,5 @@ error_union! {
 }
 
 pub use zslg_raft_types::{
-    FencedStateWrite, NodeInfo, Raft, RaftResponse, TypeConfig, membership_map,
+    FencedStateWrite, NodeInfo, RaftResponse, TypeConfig, membership_map,
 };

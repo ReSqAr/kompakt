@@ -13,32 +13,35 @@
 //! (`api::raft_peer`), which is how the self/loopback client presents the same
 //! surface as a remote one.
 
-use raft_kit::error::{InstallSnapshotError, RaftError};
+use raft_kit::alias::VoteOf;
+use raft_kit::error::{Fatal, RaftError};
 use raft_kit::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
 
 use zslg_net_types::PeerAddr;
 use zslg_node_types::NodeId;
 use zslg_raft_types::TypeConfig;
 
+use crate::raft_transport::FullSnapshot;
+
 #[async_trait::async_trait]
 pub trait RaftConsensus: Send + Sync + 'static {
     async fn append_entries(
         &self,
         rpc: AppendEntriesRequest<TypeConfig>,
-    ) -> Result<AppendEntriesResponse<NodeId>, RaftError<NodeId>>;
+    ) -> Result<AppendResult<TypeConfig>, RaftError<TypeConfig>>;
 
     async fn vote(
         &self,
-        rpc: VoteRequest<NodeId>,
-    ) -> Result<VoteResponse<NodeId>, RaftError<NodeId>>;
+        rpc: VoteRequest<TypeConfig>,
+    ) -> Result<VoteResponse<TypeConfig>, RaftError<TypeConfig>>;
 
-    async fn install_snapshot(
+    async fn full_snapshot(
         &self,
-        rpc: InstallSnapshotRequest<TypeConfig>,
-    ) -> Result<InstallSnapshotResponse<NodeId>, RaftError<NodeId, InstallSnapshotError>>;
+        vote: VoteOf<TypeConfig>,
+        snapshot: FullSnapshot,
+    ) -> Result<SnapshotResponse<TypeConfig>, Fatal<TypeConfig>>;
 
     async fn add_member(
         &self,
