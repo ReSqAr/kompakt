@@ -1,11 +1,14 @@
 //! Entry points for the tests of the crates that run a raft node on this store.
 
 use super::{
-    Arc, Error, LogId, NodeId, NodeInfo, RAFT_META_CF, RaftMetaSlot, RaftStateHandle,
-    RocksRaftStorage, Storage, StoredMembership, TypeConfig, Vote, put_meta,
+    Arc, Error, RAFT_META_CF, RaftMetaSlot, RaftStateHandle, RocksRaftStorage, Storage,
+    StoredMembership, TypeConfig, Vote, put_meta,
 };
 use rocksdb_kit::Batch;
 use zslg_consensus::ToRaft as _;
+use zslg_consensus::NodeId;
+use zslg_net::{HostPort, PeerAddr, ServerName};
+use zslg_raft::NodeInfo;
 
 /// Builds a `Raft` instance backed by RocksDB storage in `storage`, generic over
 /// the network factory so a test harness can supply its in-memory router. The
@@ -20,14 +23,13 @@ pub async fn build_raft_for_test<NF>(
     network: NF,
     storage: Arc<Storage>,
     raft_state: RaftStateHandle,
-) -> Result<zslg_raft::Raft, Error>
+) -> Result<raft_kit::Raft<TypeConfig, RocksRaftStorage>, Error>
 where
     NF: raft_kit::RaftNetworkFactory<TypeConfig>,
+    NF::Network: raft_kit::network::NetSnapshot<TypeConfig, SnapshotData = Vec<u8>>,
 {
-    let (log_store, sm) = RocksRaftStorage::open(raft_state, storage)
-        .await?
-        .into_adaptor();
-    zslg_raft::Raft::new(node_id, config, network, log_store, sm)
+    let store = RocksRaftStorage::open(raft_state, storage).await?;
+    raft_kit::Raft::new(node_id, config, network, store.clone(), store)
         .await
         .to_raft("Raft::new (test)")
         .map_err(Into::into)
@@ -43,10 +45,17 @@ pub async fn seed_foreign_membership_for_test(storage: &Storage) -> Result<(), E
     use raft_kit::Membership;
     let other = NodeId::new_v4();
     let voters: std::collections::BTreeSet<NodeId> = [other].into_iter().collect();
-    let membership: Membership<NodeId, NodeInfo> =
-        Membership::new(vec![voters.clone()], Some(voters));
-    let stored = StoredMembership::new(None::<LogId<NodeId>>, membership);
-    let vote = Vote::<NodeId>::new(1, other);
+    let placeholder = NodeInfo(PeerAddr {
+        addr: HostPort::new("foreign", 0),
+        server_name: ServerName::from("foreign"),
+    });
+    let membership = Membership::new(
+        vec![voters],
+        std::collections::BTreeMap::from([(other, placeholder)]),
+    )
+    .map_err(|e| Error::Log(zslg_log::LogError::Storage(e.to_string())))?;
+    let stored = StoredMembership::new(None, membership);
+    let vote = Vote::new(1, other);
     let cf = storage.cf(RAFT_META_CF)?;
     let mut batch = Batch::new();
     put_meta(&mut batch, &cf, RaftMetaSlot::LastMembership, &stored)?;

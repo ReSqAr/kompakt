@@ -1,7 +1,12 @@
 use super::fence::evaluate_fence;
 use super::keys::{META_KEY_WIDTH, encode_log_rank};
 use super::*;
-use raft_kit::{RaftLogReader, RaftSnapshotBuilder, RaftStorage};
+use futures::stream;
+use raft_kit::vote::RaftLeaderId as _;
+use raft_kit::{
+    IOFlushed, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine, alias,
+};
+use zslg_consensus::NodeId;
 use rocksdb_kit::Batch;
 use zslg_consensus::RaftStateError;
 use zslg_consensus::{
@@ -20,12 +25,28 @@ fn open_test_storage(dir: &std::path::Path) -> Result<Arc<Storage>, Error> {
     )?)
 }
 
+type Leader = alias::CommittedLeaderIdOf<TypeConfig>;
+
+fn leader(term: u64, node: NodeId) -> Leader {
+    <alias::LeaderIdOf<TypeConfig> as raft_kit::vote::RaftLeaderId>::new(term, node)
+}
+
+async fn append(s: &mut RocksRaftStorage, entries: Vec<Entry>) {
+    s.append(entries, IOFlushed::noop()).await.expect("append");
+}
+
+/// Apply `entries` without responders (the verdicts travel through them and
+/// are covered by the `ApplicationSuite` workload; here the state is asserted).
+async fn apply_entries(s: &mut RocksRaftStorage, entries: &[Entry]) {
+    let items = entries.iter().cloned().map(|e| Ok((e, None)));
+    s.apply(stream::iter(items)).await.expect("apply");
+}
+
 fn nid(byte: u8) -> NodeId {
     let mut bytes = [0u8; 16];
     bytes[15] = byte;
     NodeId::from_uuid(uuid::Uuid::from_bytes(bytes))
 }
-use raft_kit::CommittedLeaderId;
 use zslg_consensus::Exit;
 use zslg_log::LogIndex;
 use zslg_snapshot::SnapshotId;
@@ -54,23 +75,23 @@ async fn append_and_purge_round_trip() {
     let mut s = storage_at(&path, RaftStateHandle::new()).await;
 
     let n1 = nid(1);
-    let leader = CommittedLeaderId::new(1, n1);
-    let entries: Vec<Entry<TypeConfig>> = (1u64..=5)
+    let leader = leader(1, n1);
+    let entries: Vec<Entry> = (1u64..=5)
         .map(|i| Entry {
             log_id: LogId::new(leader, i),
             payload: EntryPayload::Blank,
         })
         .collect();
-    s.append_to_log(entries).await.expect("append");
+    append(&mut s, entries).await;
     let state = s.get_log_state().await.expect("state");
     assert_eq!(state.last_log_id.expect("last").index, 5);
 
-    s.purge_logs_upto(LogId::new(leader, 3))
+    s.purge(LogId::new(leader, 3))
         .await
         .expect("purge");
     let state = s.get_log_state().await.expect("state2");
     assert_eq!(state.last_purged_log_id.expect("purged").index, 3);
-    let kept: Vec<Entry<TypeConfig>> = s.try_get_log_entries(1..=10).await.expect("range");
+    let kept: Vec<Entry> = s.try_get_log_entries(1..=10).await.expect("range");
     assert_eq!(kept.len(), 2);
     assert_eq!(kept[0].log_id.index, 4);
     assert_eq!(kept[1].log_id.index, 5);
@@ -78,49 +99,50 @@ async fn append_and_purge_round_trip() {
     // The physical `drop_purged_prefix` in `purge_logs_upto` must unlink only
     // the purged prefix (<= 3), never the live frontier. Append past the
     // purge point and confirm all surviving + new entries still read back.
-    let more: Vec<Entry<TypeConfig>> = (6u64..=7)
+    let more: Vec<Entry> = (6u64..=7)
         .map(|i| Entry {
             log_id: LogId::new(leader, i),
             payload: EntryPayload::Blank,
         })
         .collect();
-    s.append_to_log(more).await.expect("append after purge");
-    let after: Vec<Entry<TypeConfig>> = s.try_get_log_entries(1..=10).await.expect("range2");
+    append(&mut s, more).await;
+    let after: Vec<Entry> = s.try_get_log_entries(1..=10).await.expect("range2");
     let indices: Vec<u64> = after.iter().map(|e| e.log_id.index).collect();
     assert_eq!(indices, vec![4, 5, 6, 7]);
 }
 
-/// Reproduces the header's openraft abort without openraft in the loop: a
-/// range entirely below the purge floor, which the default delegation hands
-/// to `logs.first().unwrap()`. Pins both halves of the fix —
-/// `try_get_log_entries` keeps answering empty, `limited_get_log_entries`
-/// refuses — and that a straddling range still succeeds on both.
+/// A range entirely below the purge floor. openraft 0.10 treats an empty
+/// answer to `limited_get_log_entries` as a heartbeat and retries the same
+/// range every 10 ms, never reaching a snapshot — so the store must refuse
+/// instead. Pins both halves — `try_get_log_entries` keeps answering empty,
+/// `limited_get_log_entries` refuses — and that a straddling range still
+/// succeeds on both.
 #[tokio::test]
-async fn purged_range_read_returns_empty_which_openraft_unwraps() {
+async fn purged_range_is_refused_by_limited_read_and_empty_for_plain_read() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("raft.db");
     let mut s = storage_at(&path, RaftStateHandle::new()).await;
 
-    let leader = CommittedLeaderId::new(1, nid(1));
-    let entries: Vec<Entry<TypeConfig>> = (1u64..=20)
+    let leader = leader(1, nid(1));
+    let entries: Vec<Entry> = (1u64..=20)
         .map(|i| Entry {
             log_id: LogId::new(leader, i),
             payload: EntryPayload::Blank,
         })
         .collect();
-    s.append_to_log(entries).await.expect("append");
+    append(&mut s, entries).await;
 
     // The leader snapshots and purges through index 15 while a lagging
     // follower is still owed [5, 10). With max_in_snapshot_log_to_keep = 10
     // and a 20k writes/s burst, a follower falls this far behind in well
     // under a millisecond.
-    s.purge_logs_upto(LogId::new(leader, 15))
+    s.purge(LogId::new(leader, 15))
         .await
         .expect("purge");
 
     // `try_get_log_entries` still answers with silence — legal, documented,
     // and what its non-replication callers expect.
-    let owed: Vec<Entry<TypeConfig>> = s
+    let owed: Vec<Entry> = s
         .try_get_log_entries(5u64..10u64)
         .await
         .expect("a purged range is not an error for this method");
@@ -128,16 +150,9 @@ async fn purged_range_read_returns_empty_which_openraft_unwraps() {
         owed.is_empty(),
         "the whole range is below the purge floor, so nothing is served",
     );
-    // This is the value openraft's DEFAULT limited_get_log_entries would
-    // hand to `logs.first().map(..).unwrap()` — the abort, reproduced.
-    let openraft_would_unwrap: Option<LogId<NodeId>> = owed.first().map(|e| e.log_id);
-    assert!(
-        openraft_would_unwrap.is_none(),
-        "the default delegation yields None here, and openraft unwraps it",
-    );
 
-    // Our override refuses instead, so openraft gets an error it can act on
-    // (fall back to snapshot replication) rather than a panic.
+    // Our override refuses instead of answering empty (which openraft would
+    // retry forever).
     let err = s
         .limited_get_log_entries(5u64, 10u64)
         .await
@@ -152,7 +167,7 @@ async fn purged_range_read_returns_empty_which_openraft_unwraps() {
     // methods: the survivors answer, and openraft tolerates a short read
     // (`logs.len() <= end - start`). Failing this case would break normal
     // catch-up replication, which is the thing the fix must not do.
-    let straddling: Vec<Entry<TypeConfig>> =
+    let straddling: Vec<Entry> =
         s.try_get_log_entries(10u64..20u64).await.expect("straddle");
     let indices: Vec<u64> = straddling.iter().map(|e| e.log_id.index).collect();
     assert_eq!(
@@ -160,7 +175,7 @@ async fn purged_range_read_returns_empty_which_openraft_unwraps() {
         vec![16, 17, 18, 19],
         "only the live suffix survives; this case never panics",
     );
-    let limited: Vec<Entry<TypeConfig>> = s
+    let limited: Vec<Entry> = s
         .limited_get_log_entries(10u64, 20u64)
         .await
         .expect("a partially-purged range is a short read, not a failure");
@@ -176,23 +191,23 @@ async fn invariant_purged_raft_prefix_stays_gone_across_reopen() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("raft.db");
 
-    let leader = CommittedLeaderId::new(1, nid(1));
+    let leader = leader(1, nid(1));
     {
         let mut s = storage_at(&path, RaftStateHandle::new()).await;
-        let entries: Vec<Entry<TypeConfig>> = (0u64..10)
+        let entries: Vec<Entry> = (0u64..10)
             .map(|i| Entry {
                 log_id: LogId::new(leader, i),
                 payload: EntryPayload::Blank,
             })
             .collect();
-        s.append_to_log(entries).await.expect("append");
-        s.purge_logs_upto(LogId::new(leader, 4))
+        append(&mut s, entries).await;
+        s.purge(LogId::new(leader, 4))
             .await
             .expect("purge succeeds");
     }
 
     let mut s = storage_at(&path, RaftStateHandle::new()).await;
-    let entries: Vec<Entry<TypeConfig>> = s.try_get_log_entries(0..10).await.expect("range");
+    let entries: Vec<Entry> = s.try_get_log_entries(0..10).await.expect("range");
     assert_eq!(
         entries.first().map(|e| e.log_id.index),
         Some(5),
@@ -221,18 +236,18 @@ async fn storage_at(path: &std::path::Path, raft_state: RaftStateHandle) -> Rock
 
 fn normal_entry(
     idx: u64,
-    leader: CommittedLeaderId<NodeId>,
+    leader: Leader,
     replicas: &[NodeId],
-) -> Entry<TypeConfig> {
+) -> Entry {
     fenced_entry(idx, RaftGeneration::ZERO, leader, replicas)
 }
 
 fn fenced_entry(
     idx: u64,
     expected_generation: RaftGeneration,
-    leader: CommittedLeaderId<NodeId>,
+    leader: Leader,
     replicas: &[NodeId],
-) -> Entry<TypeConfig> {
+) -> Entry {
     Entry {
         log_id: LogId::new(leader, idx),
         payload: EntryPayload::Normal(zslg_raft::FencedStateWrite {
@@ -267,8 +282,8 @@ fn snapshot_meta(start: u64, end: u64) -> SnapshotMetadata {
 fn malformed_manifest_entry(
     idx: u64,
     expected_generation: RaftGeneration,
-    leader: CommittedLeaderId<NodeId>,
-) -> Entry<TypeConfig> {
+    leader: Leader,
+) -> Entry {
     Entry {
         log_id: LogId::new(leader, idx),
         payload: EntryPayload::Normal(zslg_raft::FencedStateWrite {
@@ -306,7 +321,7 @@ fn validate_replicated_state_flags_manifest_malformations() {
 
 #[test]
 fn evaluate_fence_rejects_malformed_manifest_as_value() {
-    let leader = CommittedLeaderId::new(1, nid(1));
+    let leader = leader(1, nid(1));
     let entry = malformed_manifest_entry(1, RaftGeneration::ZERO, leader);
     let EntryPayload::Normal(write) = &entry.payload else {
         panic!("normal entry");
@@ -758,7 +773,7 @@ fn evaluate_fence_rejects_watermark_above_cutoff_as_value() {
 async fn malformed_manifest_is_rejected_and_survives_reopen() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("r.db");
-    let leader = CommittedLeaderId::new(1, nid(1));
+    let leader = leader(1, nid(1));
     let entries = vec![
         fenced_entry(1, RaftGeneration::ZERO, leader, &[nid(1), nid(2)]),
         malformed_manifest_entry(2, RaftGeneration(1), leader),
@@ -766,11 +781,9 @@ async fn malformed_manifest_is_rejected_and_survives_reopen() {
     {
         let raft_state = RaftStateHandle::new();
         let mut s = storage_at(&path, raft_state.clone()).await;
-        s.append_to_log(entries.clone()).await.expect("append");
-        // Must NOT return Err — the malformed entry is a value rejection.
-        let r = s.apply_to_state_machine(&entries).await.expect("apply");
-        assert!(matches!(r[0], RaftResponse::Applied));
-        assert!(matches!(r[1], RaftResponse::RejectedInvalidState { .. }));
+        append(&mut s, entries.clone()).await;
+        // Must NOT fail — the malformed entry is a value rejection.
+        apply_entries(&mut s, &entries).await;
         let snap = raft_state.snapshot();
         assert_eq!(
             snap.generation,
@@ -786,22 +799,22 @@ async fn malformed_manifest_is_rejected_and_survives_reopen() {
 }
 
 #[tokio::test]
-async fn delete_conflict_logs_since_removes_tail() {
+async fn truncate_after_removes_the_tail() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut s = storage_at(&dir.path().join("r.db"), RaftStateHandle::new()).await;
-    let leader = CommittedLeaderId::new(1, nid(1));
-    let entries: Vec<Entry<TypeConfig>> = (1u64..=5)
+    let leader = leader(1, nid(1));
+    let entries: Vec<Entry> = (1u64..=5)
         .map(|i| Entry {
             log_id: LogId::new(leader, i),
             payload: EntryPayload::Blank,
         })
         .collect();
-    s.append_to_log(entries).await.expect("append");
+    append(&mut s, entries).await;
 
-    s.delete_conflict_logs_since(LogId::new(leader, 3))
+    s.truncate_after(Some(LogId::new(leader, 2)))
         .await
-        .expect("delete");
-    let kept: Vec<Entry<TypeConfig>> = s.try_get_log_entries(1..=10).await.expect("range");
+        .expect("truncate");
+    let kept: Vec<Entry> = s.try_get_log_entries(1..=10).await.expect("range");
     assert_eq!(
         kept.iter().map(|e| e.log_id.index).collect::<Vec<_>>(),
         vec![1, 2]
@@ -814,11 +827,9 @@ async fn apply_normal_entry_updates_raft_state() {
     let raft_state = RaftStateHandle::new();
     let mut s = storage_at(&dir.path().join("r.db"), raft_state.clone()).await;
 
-    let leader = CommittedLeaderId::new(1, nid(1));
+    let leader = leader(1, nid(1));
     let replicas = [nid(1), nid(2), nid(3)];
-    s.apply_to_state_machine(&[normal_entry(1, leader, &replicas)])
-        .await
-        .expect("apply");
+    apply_entries(&mut s, &[normal_entry(1, leader, &replicas)]).await;
 
     let snap = raft_state.snapshot();
     assert_eq!(snap.replica.current().len(), 3);
@@ -826,7 +837,7 @@ async fn apply_normal_entry_updates_raft_state() {
     assert_eq!(snap.generation.raw(), 1);
 
     // last_applied_state persists the applied log id.
-    let (last_applied, _) = s.last_applied_state().await.expect("last applied");
+    let (last_applied, _) = s.applied_state().await.expect("last applied");
     assert_eq!(last_applied.expect("some").index, 1);
 }
 
@@ -836,11 +847,9 @@ async fn snapshot_build_install_roundtrip() {
     let raft_state = RaftStateHandle::new();
     let mut s = storage_at(&dir.path().join("r.db"), raft_state.clone()).await;
 
-    let leader = CommittedLeaderId::new(1, nid(1));
+    let leader = leader(1, nid(1));
     let replicas = [nid(1), nid(2)];
-    s.apply_to_state_machine(&[normal_entry(1, leader, &replicas)])
-        .await
-        .expect("apply");
+    apply_entries(&mut s, &[normal_entry(1, leader, &replicas)]).await;
 
     // Build a snapshot, then install it into a fresh store.
     let snapshot = s.build_snapshot().await.expect("build");
@@ -865,13 +874,11 @@ async fn snapshot_build_install_roundtrip() {
 async fn raft_state_restored_from_snapshot_on_reopen() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("r.db");
-    let leader = CommittedLeaderId::new(1, nid(1));
+    let leader = leader(1, nid(1));
     let replicas = [nid(1), nid(2), nid(3)];
     {
         let mut s = storage_at(&path, RaftStateHandle::new()).await;
-        s.apply_to_state_machine(&[normal_entry(1, leader, &replicas)])
-            .await
-            .expect("apply");
+        apply_entries(&mut s, &[normal_entry(1, leader, &replicas)]).await;
         s.build_snapshot().await.expect("build");
     }
     // Reopen: from_db must restore raft_state from the persisted snapshot blob.
@@ -885,34 +892,28 @@ async fn fenced_apply_rejects_stale_generation() {
     let dir = tempfile::tempdir().expect("tempdir");
     let raft_state = RaftStateHandle::new();
     let mut s = storage_at(&dir.path().join("r.db"), raft_state.clone()).await;
-    let leader = CommittedLeaderId::new(1, nid(1));
+    let leader = leader(1, nid(1));
 
     // Entry 1, fence ZERO on a fresh state machine → applied, generation 1.
-    let r = s
-        .apply_to_state_machine(&[fenced_entry(1, RaftGeneration::ZERO, leader, &[nid(1)])])
-        .await
-        .expect("apply 1");
-    assert!(matches!(r[0], RaftResponse::Applied));
+    apply_entries(
+        &mut s,
+        &[fenced_entry(1, RaftGeneration::ZERO, leader, &[nid(1)])],
+    )
+    .await;
     assert_eq!(raft_state.snapshot().generation, RaftGeneration(1));
 
     // Entry 2 with a STALE fence (ZERO, but applied generation is 1):
     // committed in the log, but a no-op on the state machine.
-    let r = s
-        .apply_to_state_machine(&[fenced_entry(
+    apply_entries(
+        &mut s,
+        &[fenced_entry(
             2,
             RaftGeneration::ZERO,
             leader,
             &[nid(1), nid(2), nid(3)],
-        )])
-        .await
-        .expect("apply 2");
-    assert!(matches!(
-        r[0],
-        RaftResponse::RejectedStaleGeneration {
-            expected: RaftGeneration(0),
-            current: RaftGeneration(1),
-        }
-    ));
+        )],
+    )
+    .await;
     let snap = raft_state.snapshot();
     assert_eq!(
         snap.generation,
@@ -922,11 +923,11 @@ async fn fenced_apply_rejects_stale_generation() {
     assert_eq!(snap.manifest_state.hlc_cutoff, Some(zslg_time::Hlc(1)));
 
     // Entry 3 with the CORRECT fence (1) → applied, generation 3.
-    let r = s
-        .apply_to_state_machine(&[fenced_entry(3, RaftGeneration(1), leader, &[nid(1)])])
-        .await
-        .expect("apply 3");
-    assert!(matches!(r[0], RaftResponse::Applied));
+    apply_entries(
+        &mut s,
+        &[fenced_entry(3, RaftGeneration(1), leader, &[nid(1)])],
+    )
+    .await;
     let snap = raft_state.snapshot();
     assert_eq!(snap.generation, RaftGeneration(3));
     assert_eq!(snap.manifest_state.hlc_cutoff, Some(zslg_time::Hlc(3)));
@@ -936,7 +937,7 @@ async fn fenced_apply_rejects_stale_generation() {
 async fn reopen_replays_fence_verdicts_deterministically() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("r.db");
-    let leader = CommittedLeaderId::new(1, nid(1));
+    let leader = leader(1, nid(1));
     // 1: accepted (fence 0); 2: REJECTED (stale fence 0); 3: accepted (fence 1).
     let entries = vec![
         fenced_entry(1, RaftGeneration::ZERO, leader, &[nid(1)]),
@@ -946,11 +947,9 @@ async fn reopen_replays_fence_verdicts_deterministically() {
     {
         let raft_state = RaftStateHandle::new();
         let mut s = storage_at(&path, raft_state.clone()).await;
-        s.append_to_log(entries.clone()).await.expect("append");
-        let r = s.apply_to_state_machine(&entries).await.expect("apply");
-        assert!(matches!(r[0], RaftResponse::Applied));
-        assert!(matches!(r[1], RaftResponse::RejectedStaleGeneration { .. }));
-        assert!(matches!(r[2], RaftResponse::Applied));
+        append(&mut s, entries.clone()).await;
+        apply_entries(&mut s, &entries).await;
+        assert_eq!(raft_state.snapshot().generation, RaftGeneration(3));
     }
     // Reopen: the forward replay must re-evaluate every fence and reach the
     // same end state — the rejected entry 2 must stay rejected, so its
@@ -978,7 +977,7 @@ async fn reopen_replays_fence_verdicts_deterministically() {
 async fn reopen_with_unpurged_log_entries_below_snapshot_is_clean() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("r.db");
-    let leader = CommittedLeaderId::new(1, nid(1));
+    let leader = leader(1, nid(1));
     let entries = vec![
         fenced_entry(1, RaftGeneration::ZERO, leader, &[nid(1)]),
         fenced_entry(2, RaftGeneration(1), leader, &[nid(1)]),
@@ -988,9 +987,8 @@ async fn reopen_with_unpurged_log_entries_below_snapshot_is_clean() {
         let mut s = storage_at(&path, raft_state.clone()).await;
         // Entries are in the LOG and applied; the snapshot blob covers
         // them; the log is deliberately NOT purged.
-        s.append_to_log(entries.clone()).await.expect("append");
-        let r = s.apply_to_state_machine(&entries).await.expect("apply");
-        assert!(r.iter().all(|x| matches!(x, RaftResponse::Applied)));
+        append(&mut s, entries.clone()).await;
+        apply_entries(&mut s, &entries).await;
         s.build_snapshot().await.expect("build snapshot");
     }
     let restored = RaftStateHandle::new();
@@ -1015,7 +1013,6 @@ async fn invariant_corrupt_snapshot_blob_is_fatal_at_open() {
             meta: SnapshotMeta {
                 last_log_id: None,
                 last_membership: StoredMembership::default(),
-                snapshot_id: "corrupt-test".to_owned(),
             },
             data: vec![0xFF, 0x00, 0xAB],
         };
@@ -1064,17 +1061,27 @@ fn raft_meta_slots_have_distinct_one_byte_keys() {
     let mut seen = std::collections::BTreeSet::new();
     for slot in [
         RaftMetaSlot::Vote,
-        RaftMetaSlot::Committed,
         RaftMetaSlot::LastApplied,
         RaftMetaSlot::LastPurged,
         RaftMetaSlot::LastMembership,
-        RaftMetaSlot::SnapshotIndex,
         RaftMetaSlot::SnapshotBlob,
     ] {
         let key = encode_meta_key(slot);
         assert_eq!(key.len(), META_KEY_WIDTH);
         assert!(seen.insert(key), "{slot:?} shares a key with another slot");
     }
+}
+
+/// On-disk bytes of the surviving slots do not move when slots are retired:
+/// bytes 1 and 5 stay reserved (no renumbering).
+#[test]
+fn surviving_meta_slots_keep_their_bytes() {
+    let bytes = |slot| encode_meta_key(slot)[0];
+    assert_eq!(bytes(RaftMetaSlot::Vote), 0);
+    assert_eq!(bytes(RaftMetaSlot::LastApplied), 2);
+    assert_eq!(bytes(RaftMetaSlot::LastPurged), 3);
+    assert_eq!(bytes(RaftMetaSlot::LastMembership), 4);
+    assert_eq!(bytes(RaftMetaSlot::SnapshotBlob), 6);
 }
 
 /// Load-bearing: retirement is a `DeleteRange` over **encoded bytes**, so if
