@@ -30,8 +30,8 @@ Things in the current code that the migration must not lose:
 
 | # | Question | Expected answer |
 |---|---|---|
-| 1 | Must 0.10 binaries read 0.9 data or talk to 0.9 nodes? | No: nothing deployed, reset state (as nlnr does). ~80% |
-| 2 | Network: port to `RaftNetworkV2` or wrap v1 in `openraft-legacy`? | Port, if snapshots already travel as one blob. Depends on 1 |
+| 1 | Must 0.10 binaries read 0.9 data or talk to 0.9 nodes? | **Settled (D1): no.** |
+| 2 | Network: port to `RaftNetworkV2` or wrap v1 in `openraft-legacy`? | **Settled by D1: port.** Open detail: snapshot transfer size |
 | 3 | Storage shape: one struct implementing both traits, or split log / state machine? | One struct, keeps the atomic meta batch |
 | 4 | Snapshot data: keep the in-memory postcard blob, or move to file/checkpoint? | Keep the blob; size is the open fact |
 | 5 | Does the apply fence change with responder-after-durable? | No semantic change; send responses after the batch |
