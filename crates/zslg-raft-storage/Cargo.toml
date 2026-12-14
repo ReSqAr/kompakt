@@ -27,8 +27,9 @@ zslg-raft = { workspace = true }
 zslg-time = { workspace = true }
 
 [dev-dependencies]
-zslg-node-types = { workspace = true, features = ["testing"] }
-zslg-raft-types = { workspace = true, features = ["testing"] }
+# `testing` switches on the `From<u64> for NodeId` / `Default for NodeInfo`
+# shims that openraft's storage Suite needs; the ports crate forwards them.
+zslg-raft = { workspace = true, features = ["testing"] }
 zslg-snapshot = { workspace = true }
 proptest = { workspace = true }
 bytesize = { workspace = true }

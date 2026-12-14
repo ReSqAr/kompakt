@@ -5637,9 +5637,7 @@ dependencies = [
  "zslg-lifecycle-types",
  "zslg-log",
  "zslg-net",
- "zslg-node-types",
  "zslg-raft",
- "zslg-raft-types",
  "zslg-snapshot",
  "zslg-time",
 ]
