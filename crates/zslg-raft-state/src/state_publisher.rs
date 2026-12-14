@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
+use raft_kit::WatchReceiver as _;
 use zslg_consensus::NodeId;
 use zslg_consensus::RaftStateHandle;
 use zslg_raft::RaftMetricsSource;
@@ -21,7 +22,7 @@ use zslg_time::Hlc;
 /// config, `voter_ids` yields the union of both of its configs, which is the
 /// right answer for every consumer here — a node in either half can vote, so a
 /// node in either half is one the replica set may target.
-fn voters_of(metrics: &raft_kit::RaftMetrics<NodeId, zslg_raft::NodeInfo>) -> BTreeSet<NodeId> {
+fn voters_of(metrics: &raft_kit::RaftMetrics<zslg_raft::TypeConfig>) -> BTreeSet<NodeId> {
     metrics.membership_config.membership().voter_ids().collect()
 }
 
@@ -48,9 +49,9 @@ impl RaftStatePublisher {
         tracing::info!("raft state publisher: starting");
         let mut metrics_rx = self.raft.metrics();
         let mut state_rx = self.raft_state.subscribe();
-        let mut prev_leader = metrics_rx.borrow().current_leader;
+        let mut prev_leader = metrics_rx.borrow_watched().current_leader;
         {
-            let metrics = metrics_rx.borrow().clone();
+            let metrics = metrics_rx.borrow_watched().clone();
             self.raft_state.blend_raft_metrics(
                 metrics.current_leader,
                 metrics.current_term,
@@ -75,7 +76,7 @@ impl RaftStatePublisher {
                         tracing::info!("raft state publisher: raft metrics closed");
                         return Ok(());
                     }
-                    let metrics = metrics_rx.borrow().clone();
+                    let metrics = metrics_rx.borrow_watched().clone();
                     self.raft_state.blend_raft_metrics(
                         metrics.current_leader,
                         metrics.current_term,
@@ -99,7 +100,7 @@ impl RaftStatePublisher {
     }
 
     fn emit_leadership_gauges(&self, prev_leader: &mut Option<NodeId>) {
-        let current_leader = self.raft.metrics().borrow().current_leader;
+        let current_leader = self.raft.metrics().borrow_watched().current_leader;
         if current_leader != *prev_leader {
             // Leadership transition. The `zslg_raft_has_leader` gauge shows *current*
             // state across the fleet; these logs give the transition + timing so

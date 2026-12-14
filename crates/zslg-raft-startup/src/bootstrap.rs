@@ -28,6 +28,7 @@
 //! the node is not "started" until it has reached a quorum and caught up to
 //! that quorum's applied generation.
 use futures::FutureExt as _;
+use raft_kit::WatchReceiver as _;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -114,7 +115,7 @@ where
                     let mut warn_tick = startup_warn_ticker();
                     loop {
                         {
-                            let m = rx.borrow();
+                            let m = rx.borrow_watched();
                             if m.membership_config
                                 .membership()
                                 .voter_ids()
@@ -127,7 +128,7 @@ where
                         tokio::select! {
                             changed = rx.changed() => {
                                 if changed.is_err() {
-                                    break rx.borrow().clone();
+                                    break rx.borrow_watched().clone();
                                 }
                             }
                             _ = warn_tick.tick() => warn!(

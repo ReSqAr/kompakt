@@ -5530,6 +5530,7 @@ dependencies = [
 name = "zslg-raft-rpc"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "raft-kit",
  "tokio",
  "tokio-util",
@@ -5582,6 +5583,7 @@ dependencies = [
  "error-union",
  "futures",
  "metrics-kit",
+ "raft-kit",
  "shutdown",
  "tokio",
  "tokio-util",

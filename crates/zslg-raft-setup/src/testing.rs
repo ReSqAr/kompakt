@@ -15,11 +15,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::Raft;
 use raft_kit::Config;
 use rocksdb_kit::{CfSpec, Storage, StorageConfig};
 use testing_kit::wait_until;
 use zslg_consensus::{NodeId, RaftStateHandle};
-use zslg_raft::Raft;
 use zslg_raft_fake::MemFabric;
 pub use zslg_raft_fake::Partition;
 use zslg_raft_storage::{RAFT_LOG_CF, RAFT_META_CF, build_raft_for_test};
