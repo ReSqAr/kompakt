@@ -396,7 +396,8 @@ mod tests {
     #[tokio::test]
     async fn snapshot_over_the_frame_cap_is_refused_cleanly() {
         use crate::frame::FrameSink;
-        let (wr, _rd) = tokio::io::duplex(64 * 1024);
+        // Room for a whole under-cap frame, so the write completes unread.
+        let (wr, _rd) = tokio::io::duplex(16 * 1024 * 1024);
         let mut sink = FrameSink::new(wr, std::sync::Arc::new(NullClock), None);
         let err = sink
             .feed(full_snapshot_request(9 * 1024 * 1024))
