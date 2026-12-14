@@ -24,6 +24,8 @@
     reason = "a private module in a binary crate; `pub` is how the binary reaches it"
 )]
 
+pub mod tokio_bridge;
+
 use std::net::SocketAddr;
 use zslg::ConfigError;
 
@@ -122,6 +124,8 @@ pub fn init_prometheus(addr: SocketAddr) -> Result<(), Error> {
                 "prometheus exporter install failed: {e}"
             )))
         })?;
+    // tokio-metrics writes to metrics 0.24; forward it into the exporter above.
+    tokio_bridge::install();
     zslg::describe_metrics();
     Ok(())
 }

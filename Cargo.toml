@@ -24,9 +24,11 @@ hyper-util = { version = "0", features = ["tokio"] }
 itertools = "0"
 jiff = "1"
 memory-stats = { version = "1", features = ["always_use_statm"] }
-metrics = "0.24"
-metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
-metrics-util = "0.20"
+metrics = "0.25"
+# tokio-metrics (latest 0.5.2) still writes to metrics 0.24; see zslg examples common/tokio_bridge.rs
+metrics-v024 = { package = "metrics", version = "0.24" }
+metrics-exporter-prometheus = { version = "0.19", default-features = false, features = ["http-listener"] }
+metrics-util = "0.21"
 object_store = { version = "0.14", features = [] }
 openraft = { version = "0.9", features = ["serde"] }
 parking_lot = "0.13"
@@ -152,7 +154,7 @@ zslg-log-fake = { path = "crates/zslg-log-fake" }
 zslg-time-types = { path = "crates/zslg-time-types" }
 
 [workspace.lints.clippy]
-all = "deny"
+all = { level = "deny", priority = -1 }
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
@@ -162,6 +164,10 @@ allow_attributes_without_reason = "deny"
 must_use_candidate = "deny"
 large_futures = "deny"
 large_stack_frames = "deny"
+# metrics 0.25's `Key` caches its hash in a `OnceLock`, so clippy treats it as a
+# mutable key. Its `Hash`/`Eq` never change; the tests that collect a
+# `DebuggingRecorder` snapshot into a `HashMap` are the only hits.
+mutable_key_type = "allow"
 
 [workspace.lints.rust]
 unreachable_pub = "deny"
