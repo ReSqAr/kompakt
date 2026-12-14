@@ -239,3 +239,23 @@ pub fn fast_raft_config() -> Arc<Config> {
         .expect("valid raft config"),
     )
 }
+
+/// [`fast_raft_config`] with an aggressive log-truncation cadence: a snapshot
+/// every `logs_since_last` entries, and the log purged right up to it. A
+/// follower cut off for longer than that cannot be caught up from the log and
+/// must receive a snapshot.
+#[must_use]
+pub fn snapshotting_raft_config(logs_since_last: u64) -> Arc<Config> {
+    Arc::new(
+        Config {
+            heartbeat_interval: 50,
+            election_timeout_min: 200,
+            election_timeout_max: 400,
+            snapshot_policy: raft_kit::SnapshotPolicy::LogsSinceLast(logs_since_last),
+            max_in_snapshot_log_to_keep: 0,
+            ..Default::default()
+        }
+        .validate()
+        .expect("valid raft config"),
+    )
+}

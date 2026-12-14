@@ -27,10 +27,9 @@ metrics!(pub "zslg_", raft_storage; {
          entries, i.e. the whole range was already purged. openraft's \
          DEFAULT limited_get_log_entries would unwrap that empty result \
          and abort the process (our release profile sets panic=abort); \
-         we override it to return a StorageError instead, so openraft \
-         falls back to snapshot replication. Non-zero therefore means \
-         that fallback is being exercised — a follower fell behind the \
-         purge floor — not that anything crashed.";
+         we refuse the read with an I/O error instead. Non-zero means a \
+         follower's replication asked for entries below the purge floor — \
+         a race the leader's engine normally avoids by sending a snapshot.";
 });
 
 /// Every metric this crate declares.
