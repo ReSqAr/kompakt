@@ -30,7 +30,7 @@ metrics-v024 = { package = "metrics", version = "0.24" }
 metrics-exporter-prometheus = { version = "0.19", default-features = false, features = ["http-listener"] }
 metrics-util = "0.21"
 object_store = { version = "0.14", features = [] }
-openraft = { version = "0.9", features = ["serde"] }
+openraft = { version = "0.10", features = ["serde"] }
 parking_lot = "0.13"
 postcard = { version = "1", features = ["use-std"] }
 pprof = { version = "0", features = ["flamegraph"] }
