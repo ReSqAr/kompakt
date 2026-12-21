@@ -24,10 +24,18 @@
 //! The cutoff never regresses, and this type is the sole arbiter of what counts
 //! as an advance — callers act on `set_cutoff`'s answer instead of comparing for
 //! themselves. `set_lock` serialises concurrent callers so that answer is stable.
+//!
+//! A `set_cutoff` cancelled during step 3 (its future dropped) leaves its
+//! drain in `set_lock`, and the next call finishes it before anything else.
+//! Otherwise that call would wait only for the generation it replaces, while
+//! guards of the older one, with HLCs up to the cancelled call's cutoff, could
+//! still be in flight.
 
 use parking_lot::Mutex as SyncMutex;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::futures::OwnedNotified;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::metrics;
@@ -53,7 +61,9 @@ impl Drop for TrackedHlcCutoff {
 
 pub struct HlcGate {
     current: SyncMutex<Arc<TrackedHlcCutoff>>,
-    set_lock: AsyncMutex<()>,
+    /// Serialises `set_cutoff`, and holds the drain of a call that was
+    /// cancelled before its drain finished.
+    set_lock: AsyncMutex<Option<Pin<Box<OwnedNotified>>>>,
 }
 
 impl std::fmt::Debug for HlcGate {
@@ -115,7 +125,7 @@ impl HlcGate {
                 cutoff,
                 drained: Arc::new(Notify::new()),
             })),
-            set_lock: AsyncMutex::new(()),
+            set_lock: AsyncMutex::new(None),
         }
     }
 
@@ -148,12 +158,20 @@ impl HlcGate {
     /// Ignoring skips the drain safely, because guards under the current cutoff
     /// are for HLCs strictly above it and cannot be what `new` needs to wait
     /// for. It is still not a fast path: the check sits behind `set_lock`, so a
-    /// concurrent drain of the same value is awaited before answering `false`.
+    /// concurrent drain of the same value, or the unfinished drain of a
+    /// cancelled call, is awaited before answering `false`.
+    ///
+    /// Cancelling the call is safe: the cutoff may already be installed, and
+    /// the next call finishes its drain.
     #[must_use]
     pub async fn set_cutoff(&self, new: Hlc) -> bool {
-        let _lock = self.set_lock.lock().await;
+        let mut unfinished = self.set_lock.lock().await;
+        if let Some(drain) = unfinished.as_mut() {
+            wait_drained(drain, new).await;
+            *unfinished = None;
+        }
 
-        let mut notified = {
+        let drain = {
             let mut current = self.current.lock();
             if current.cutoff.is_some_and(|c| new <= c) {
                 return false;
@@ -169,28 +187,34 @@ impl HlcGate {
                 drained: Arc::new(Notify::new()),
             });
 
-            notified
+            // Kept in `set_lock` until it completes: see the header.
+            unfinished.insert(notified)
         };
-
-        let _probe = metrics::hlc_cutoff_drain_probe();
-        // Race the drain against a warn-ticker so a stuck in-flight write (an
-        // `HlcGuard` that never drops) is visible instead of hanging silently.
-        let started = tokio::time::Instant::now();
-        let mut warn_tick = tokio::time::interval(SET_CUTOFF_DRAIN_WARN_INTERVAL);
-        warn_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        warn_tick.tick().await; // consume the immediate first tick
-        loop {
-            tokio::select! {
-                () = &mut notified => break,
-                _ = warn_tick.tick() => tracing::warn!(
-                    cutoff = ?new,
-                    elapsed_s = started.elapsed().as_secs(),
-                    "hlc cutoff: still draining in-flight writes for set_cutoff \
-                     (a stuck write blocks the leader's snapshot progress)"
-                ),
-            }
-        }
+        wait_drained(drain, new).await;
+        *unfinished = None;
         true
+    }
+}
+
+/// Step 3: wait until `drain` completes, the previous generation empty.
+async fn wait_drained(drain: &mut Pin<Box<OwnedNotified>>, cutoff: Hlc) {
+    let _probe = metrics::hlc_cutoff_drain_probe();
+    // Race the drain against a warn-ticker so a stuck in-flight write (an
+    // `HlcGuard` that never drops) is visible instead of hanging silently.
+    let started = tokio::time::Instant::now();
+    let mut warn_tick = tokio::time::interval(SET_CUTOFF_DRAIN_WARN_INTERVAL);
+    warn_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    warn_tick.tick().await; // consume the immediate first tick
+    loop {
+        tokio::select! {
+            () = &mut *drain => break,
+            _ = warn_tick.tick() => tracing::warn!(
+                ?cutoff,
+                elapsed_s = started.elapsed().as_secs(),
+                "hlc cutoff: still draining in-flight writes for set_cutoff \
+                 (a stuck write blocks the leader's snapshot progress)"
+            ),
+        }
     }
 }
 

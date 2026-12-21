@@ -334,3 +334,70 @@ fn starting_at_none_is_new() {
     assert_eq!(gate.current(), None);
     assert!(gate.check_hlc(Hlc(0)).is_ok());
 }
+
+// ── cancellation ────────────────────────────────────────────────────
+
+/// Spawns `set_cutoff(c)`, lets it reach its drain, and aborts it there.
+async fn cancel_mid_drain(gate: &Arc<HlcGate>, c: Hlc) {
+    let g = gate.clone();
+    let call = tokio::spawn(async move { g.set_cutoff(c).await });
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!call.is_finished(), "set_cutoff({c:?}) must be draining");
+    call.abort();
+    assert!(call.await.expect_err("aborted").is_cancelled());
+}
+
+/// A call cancelled mid-drain leaves guards of the generation it replaced in
+/// flight. The next call must wait for them too, not only for the
+/// generation it replaces itself.
+#[tokio::test(start_paused = true)]
+async fn set_cutoff_finishes_the_drain_of_a_cancelled_call() {
+    let gate = Arc::new(HlcGate::starting_at(Some(Hlc(0))));
+    let guard = gate.check_hlc(Hlc(1)).expect("guard");
+    cancel_mid_drain(&gate, Hlc(1)).await;
+    assert_eq!(gate.current(), Some(Hlc(1)), "installed before the drain");
+
+    let g = gate.clone();
+    let mut next = tokio::spawn(async move { g.set_cutoff(Hlc(2)).await });
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !next.is_finished(),
+        "the write at 1 is still in flight: set_cutoff(2) must wait for it"
+    );
+
+    drop(guard);
+    let advanced = tokio::time::timeout(Duration::from_secs(1), &mut next)
+        .await
+        .expect("timeout")
+        .expect("join");
+    assert!(advanced);
+}
+
+/// `false` after a cancelled call of the same value still means drained.
+#[tokio::test(start_paused = true)]
+async fn same_value_after_a_cancelled_call_waits_for_its_drain() {
+    let gate = Arc::new(HlcGate::starting_at(Some(Hlc(0))));
+    let guard = gate.check_hlc(Hlc(1)).expect("guard");
+    cancel_mid_drain(&gate, Hlc(1)).await;
+
+    let g = gate.clone();
+    let mut again = tokio::spawn(async move { g.set_cutoff(Hlc(1)).await });
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !again.is_finished(),
+        "set_cutoff(1) must not answer before the write at 1 is done"
+    );
+
+    drop(guard);
+    let advanced = tokio::time::timeout(Duration::from_secs(1), &mut again)
+        .await
+        .expect("timeout")
+        .expect("join");
+    assert!(!advanced, "1 was already installed");
+}
