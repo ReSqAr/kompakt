@@ -697,9 +697,13 @@ fn invariant_committed_cutoff_may_not_regress() {
     );
     assert!(check(Some(Hlc(200)), Some(Hlc(300))).is_ok(), "advance");
     assert!(check(None, Some(Hlc(100))).is_ok(), "first cutoff");
-    // Deliberately NOT a rule: nothing sets a committed cutoff back to `None`,
-    // and rejecting it here would turn a state reseed into a value rejection.
-    assert!(check(Some(Hlc(200)), None).is_ok());
+    assert!(check(None, None).is_ok(), "bootstrap: no cutoff yet");
+    // Clearing is a regression too (`None < Some(_)`): a replica restarting
+    // from a cleared state would build its gate with no cutoff at all.
+    assert!(matches!(
+        check(Some(Hlc(200)), None),
+        Err(RaftStateError::CutoffCleared { previous: Hlc(200) })
+    ));
 }
 
 /// Like every other structural violation, a regression is a *value* rejection

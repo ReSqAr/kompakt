@@ -314,3 +314,23 @@ fn cutoff_error_display_contains_context() {
     assert!(msg.contains("5"), "message should contain hlc: {msg}");
     assert!(msg.contains("10"), "message should contain cutoff: {msg}");
 }
+
+#[tokio::test]
+async fn starting_at_enforces_the_cutoff_from_the_start() {
+    let gate = HlcGate::starting_at(Some(Hlc(100)));
+    assert_eq!(gate.current(), Some(Hlc(100)));
+    assert!(gate.check_hlc(Hlc(50)).is_err());
+    assert!(gate.check_hlc(Hlc(100)).is_err());
+    assert!(gate.check_hlc(Hlc(101)).is_ok());
+    // Not an advance, and nothing to drain.
+    assert!(!gate.set_cutoff(Hlc(100)).await);
+    assert!(gate.set_cutoff(Hlc(150)).await);
+    assert!(gate.check_hlc(Hlc(150)).is_err());
+}
+
+#[test]
+fn starting_at_none_is_new() {
+    let gate = HlcGate::starting_at(None);
+    assert_eq!(gate.current(), None);
+    assert!(gate.check_hlc(Hlc(0)).is_ok());
+}

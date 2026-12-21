@@ -257,7 +257,8 @@ fn replicated_with(
 /// validation is fenced pre-commit (`raft_storage::validate_replicated_state`,
 /// unit-tested there) and also runs pre-flight in `replicate_state`. This test
 /// pins that apply itself accepts a
-/// cutoff regression (the documented new-leader case, CLAUDE.md §12).
+/// cutoff regression: the fence (`validate_cutoff_advance`) is what rejects
+/// one, before apply.
 #[test]
 fn apply_allows_cutoff_regression() {
     let s = RaftStateHandle::new();
@@ -270,7 +271,7 @@ fn apply_allows_cutoff_regression() {
         replicated_with(Vec::new(), Some(Hlc(50)), Some(Hlc(60))),
         make_gen(2),
     )
-    .expect("cutoff regression is legitimate (new leader's first SetCutoff)");
+    .expect("apply itself does not fence the cutoff");
     assert_eq!(s.snapshot().manifest_state.hlc_cutoff, Some(Hlc(60)));
 }
 

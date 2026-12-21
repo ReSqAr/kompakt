@@ -15,11 +15,16 @@
 //! committed cutoff can therefore never sit below snapshot coverage, leaving
 //! nothing to floor.
 //!
-//! A new leader may legitimately commit a *lower* cutoff than its predecessor
-//! (CLAUDE.md §12). That is not this loop's problem to detect: it calls
-//! `set_cutoff` unconditionally and lets the gate arbitrate, which is why
-//! `drained_tx` publishes only on an advance and stays in lockstep with what is
-//! actually being enforced.
+//! The committed cutoff never goes down, and never goes from `Some` back to
+//! `None`: the leader proposes only above the committed cutoff, and every
+//! Raft member's apply fence rejects anything else
+//! (`validate_cutoff_advance`). The loop still calls `set_cutoff`
+//! unconditionally and lets the gate arbitrate, so `drained_tx` publishes only
+//! what is actually being enforced.
+//!
+//! On restart the gate is built already enforcing the restored cutoff
+//! (`HlcGate::starting_at`), so there is no window before this loop's first
+//! `set_cutoff`.
 
 use std::sync::Arc;
 use zslg_consensus::RaftStateView;
@@ -63,9 +68,14 @@ impl CutoffApplier {
         let mut rx = self.raft_state.subscribe();
 
         let initial_state = self.raft_state.snapshot();
-        if let Some(initial_cutoff) = initial_state.manifest_state.hlc_cutoff
-            && self.hlc_gate.set_cutoff(initial_cutoff).await
-        {
+        if let Some(initial_cutoff) = initial_state.manifest_state.hlc_cutoff {
+            // Published even when `set_cutoff` answers `false`: then the gate
+            // already enforces this cutoff or a higher one, either from
+            // `HlcGate::starting_at` or from an earlier `set_cutoff` that
+            // finished its drain under `set_lock`. Either way the cutoff is
+            // drained, and nothing was published before, so this cannot
+            // regress the published value.
+            let _ = self.hlc_gate.set_cutoff(initial_cutoff).await;
             let _ = self.drained_tx.send(Some(initial_cutoff));
             debug!(cutoff = ?initial_cutoff, "initial hlc cutoff applied");
         }
@@ -167,9 +177,53 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
     }
 
-    /// The regression guard lives in `HlcGate`: once a cutoff has drained, a
-    /// later raft state whose (invariant-respecting) cutoff regressed below it —
-    /// a new leader lowering the cutoff but staying at or above the watermark —
+    /// A restart, as `zslg-replica-node` wires it: the gate is built from the
+    /// restored Raft state, so it rejects at or below the committed cutoff
+    /// before the applier has run at all. The applier's first `set_cutoff`
+    /// then answers `false` (nothing to advance), and the cutoff must still be
+    /// published, or the leader's quorum wait would not see this replica.
+    ///
+    /// Before the fix the gate started empty and admitted HLC 500 here until
+    /// the applier task was first polled (found by anneal's durability model).
+    #[tokio::test(flavor = "current_thread")]
+    async fn restart_gate_enforces_restored_cutoff_before_the_applier_runs() {
+        let raft_state = RaftStateHandle::new();
+        raft_state.replace(state_with(Some(Hlc(1_000)), Some(Hlc(1_000))));
+
+        let gate = Arc::new(HlcGate::starting_at(
+            raft_state.snapshot().manifest_state.hlc_cutoff,
+        ));
+        let (drained_tx, mut drained_rx) = watch::channel(None);
+        let cancel = CancellationToken::new();
+        let applier = CutoffApplier::new(
+            Arc::new(raft_state.clone()),
+            gate.clone(),
+            drained_tx,
+            cancel.clone(),
+        );
+        let handle = tokio::spawn(applier.run::<crate::Error>());
+
+        // The applier task has not been polled yet (current-thread runtime).
+        assert!(gate.check_hlc(Hlc(500)).is_err());
+        assert!(gate.check_hlc(Hlc(1_000)).is_err());
+        assert!(gate.check_hlc(Hlc(1_001)).is_ok());
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while *drained_rx.borrow() != Some(Hlc(1_000)) {
+                drained_rx.changed().await.expect("watch alive");
+            }
+        })
+        .await
+        .expect("the restored cutoff is published although the gate already enforced it");
+        assert!(gate.check_hlc(Hlc(500)).is_err());
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
+    }
+
+    /// Defense in depth: the fence (`validate_cutoff_advance`) keeps a lower
+    /// cutoff from ever being committed, but if a raft state whose cutoff
+    /// regressed below a drained one still reached the applier, `HlcGate`
     /// must leave both the published cutoff and the enforced cutoff untouched.
     #[tokio::test]
     async fn applier_ignores_regressed_cutoff() {
@@ -196,8 +250,8 @@ mod tests {
         .await
         .expect("initial cutoff must drain to 200");
 
-        // New leader commits a regressed cutoff (150) that still respects the
-        // invariant (>= watermark 100). 150 < 200, so HlcGate ignores it.
+        // A regressed cutoff (150) that still respects the watermark
+        // invariant (>= 100). 150 < 200, so HlcGate ignores it.
         raft_state.replace(state_with(Some(Hlc(150)), Some(Hlc(100))));
 
         // A no-op produces no drained_tx send, so there is nothing to await:

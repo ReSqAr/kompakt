@@ -114,15 +114,18 @@ pub enum RaftStateError {
     #[error("manifest watermark {watermark:?} is above the hlc cutoff {cutoff:?}")]
     WatermarkAboveCutoff { watermark: Hlc, cutoff: Hlc },
     /// The committed HLC cutoff moved backwards (CLAUDE.md §8: it may never,
-    /// per replica, ever). The leader's integrator already declines a
-    /// non-advancing `AdvanceCutoff`, so this fires only if that single writer
-    /// is wrong — a bug, lost leadership mid-change, or a stale in-flight
-    /// proposal. Distinct from a *proposed* cutoff below the previous leader's,
-    /// which is expected (CLAUDE.md §12) and is either skipped before proposal
-    /// or absorbed as a no-op by each replica's `HlcGate`; this is about the
-    /// committed value.
+    /// per replica, ever). The leader proposes only above the committed cutoff
+    /// and its integrator declines a non-advancing `AdvanceCutoff`, so this
+    /// fires only if that single writer is wrong — a bug, lost leadership
+    /// mid-change, or a stale in-flight proposal.
     #[error("committed hlc cutoff would regress from {previous:?} to {proposed:?}")]
     CutoffRegressed { previous: Hlc, proposed: Hlc },
+    /// The committed HLC cutoff would be cleared (`Some` to `None`). The same
+    /// rule as [`Self::CutoffRegressed`]: a cleared cutoff admits every HLC, and
+    /// a replica restarting from that state would start its gate with no
+    /// cutoff at all.
+    #[error("committed hlc cutoff {previous:?} would be cleared")]
+    CutoffCleared { previous: Hlc },
     /// A joint → joint retarget changed the outgoing set. The doc requires the
     /// `old` set to be identical across a retarget: the drain bound is sampled
     /// from `old`, and every quorum in the episode is a quorum of `old`, so

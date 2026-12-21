@@ -62,26 +62,24 @@ pub fn validate_replicated_state(state: &crate::ReplicatedRaftState) -> Result<(
 /// (it takes only the prior membership), so it is its own validator rather than
 /// a widened signature through four call sites.
 ///
-/// CLAUDE.md §8 — the cutoff may never go backwards. That rule is already kept
-/// by the leader's integrator, which turns a non-advancing `AdvanceCutoff` into
-/// a no-op; checking it here too is the same argument
-/// [`RaftStateError::JointExitTooEarly`] makes for its own rule, that one
-/// writer's discipline is not the place to enforce a durability invariant.
-///
-/// A proposed cutoff *below the previous leader's* is a different thing and is
-/// expected (CLAUDE.md §12): it is skipped before proposal when it would open an
-/// empty window, and absorbed as a no-op by each replica's `HlcGate` otherwise.
-/// This rule is about the committed value, which only ever advances.
+/// CLAUDE.md §8 — the cutoff may never go backwards, and once set it may never
+/// be cleared: with `None < Some(_)`, the committed cutoff only goes up. The
+/// leader's cutoff job proposes only above the committed cutoff, and its
+/// integrator turns a non-advancing `AdvanceCutoff` into a no-op; checking it
+/// here too is the same argument [`RaftStateError::JointExitTooEarly`] makes
+/// for its own rule, that one writer's discipline is not the place to enforce
+/// a durability invariant. The fence runs this on every Raft member.
 pub fn validate_cutoff_advance(
     previous: Option<Hlc>,
     proposed: &crate::ReplicatedRaftState,
 ) -> Result<(), RaftStateError> {
-    if let (Some(previous), Some(proposed)) = (previous, proposed.hlc_cutoff)
-        && proposed < previous
-    {
-        return Err(RaftStateError::CutoffRegressed { previous, proposed });
+    match (previous, proposed.hlc_cutoff) {
+        (Some(previous), Some(proposed)) if proposed < previous => {
+            Err(RaftStateError::CutoffRegressed { previous, proposed })
+        }
+        (Some(previous), None) => Err(RaftStateError::CutoffCleared { previous }),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Is `proposed` a legal successor of `previous`? Needs the prior state, so

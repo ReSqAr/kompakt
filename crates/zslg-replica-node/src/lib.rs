@@ -385,7 +385,6 @@ impl ReplicaNode {
             "clock_gauges",
             run_clock_gauges(hlc_clock.clone(), shutdown.token()),
         );
-        let hlc_gate = Arc::new(HlcGate::new());
 
         let router = setup_router(hlc_clock.clone(), config.router_config(), shutdown.token())?;
 
@@ -422,6 +421,12 @@ impl ReplicaNode {
         .boxed()
         .await?;
         info!(?has_local_state, "raft setup complete");
+
+        // Built from the restored Raft state, so a restarted node enforces the
+        // cutoff it had already drained before it admits any write.
+        let hlc_gate = Arc::new(HlcGate::starting_at(
+            raft_state_view.snapshot().manifest_state.hlc_cutoff,
+        ));
 
         let stable_log = spawn_stable_store(&config.stable_log_config(), storage.clone())
             .boxed()

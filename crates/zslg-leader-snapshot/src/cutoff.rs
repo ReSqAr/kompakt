@@ -4,6 +4,7 @@
 //!   every snapshot.interval:
 //!       cutoff = hlc_now() - snapshot.cutoff_timeout,  logical := 0
 //!       skip if cutoff <= manifest_watermark           (empty window)
+//!       skip if cutoff <= committed hlc_cutoff         (not an advance)
 //!       submit AdvanceCutoff{cutoff}
 //! ```
 //!
@@ -97,12 +98,18 @@ impl CutoffJob {
         }
         let state = self.handles.raft_state.snapshot();
         let watermark = state.manifest_state.manifest_watermark;
+        let committed = state.manifest_state.hlc_cutoff;
         let Some(cutoff) = next_cutoff(
             self.handles.clock.as_ref(),
             self.config.cutoff_lag,
             watermark,
+            committed,
         ) else {
-            debug!(?watermark, "cutoff would open an empty window; skipping");
+            debug!(
+                ?watermark,
+                ?committed,
+                "cutoff would not advance past the watermark or the committed cutoff; skipping"
+            );
             metrics::snapshot_creation(SnapshotState::NoopEmptyWindow);
             return;
         };
@@ -134,18 +141,27 @@ impl CutoffJob {
     }
 }
 
-/// The cutoff to propose, or `None` when it would sit at or below committed
-/// snapshot coverage.
+/// The cutoff to propose, or `None` when it would not advance: when it sits at
+/// or below committed snapshot coverage (`watermark`) or at or below the
+/// committed cutoff.
 ///
-/// Such a cutoff opens an empty window *and* would violate
-/// `manifest_watermark <= hlc_cutoff` at the Raft write point. It is routine on
-/// a fresh leader whose clock has not yet passed the previous leader's
-/// watermark — expected, not an error (CLAUDE.md §12).
+/// The committed cutoff never goes down: the integrator turns a non-advancing
+/// `AdvanceCutoff` into a no-op, and every Raft member's apply fence rejects a
+/// lower one (`validate_cutoff_advance`). Reading it here first means this job
+/// only ever proposes an advance. Skipping is routine on a fresh leader whose
+/// clock has not yet passed the previous leader's cutoff — expected, not an
+/// error (CLAUDE.md §12).
 #[must_use]
-fn next_cutoff(clock: &dyn Clock, lag: Duration, watermark: Option<Hlc>) -> Option<Hlc> {
+fn next_cutoff(
+    clock: &dyn Clock,
+    lag: Duration,
+    watermark: Option<Hlc>,
+    committed: Option<Hlc>,
+) -> Option<Hlc> {
     let cutoff = compute_cutoff(clock, lag);
-    match watermark {
-        Some(wm) if cutoff <= wm => None,
+    // `None < Some(_)`, so this is the higher of the two bounds.
+    match watermark.max(committed) {
+        Some(floor) if cutoff <= floor => None,
         _ => Some(cutoff),
     }
 }
@@ -163,4 +179,53 @@ fn compute_cutoff(clock: &dyn Clock, lag: Duration) -> Hlc {
         physical_ms: parts.physical_ms.saturating_sub(lag_ms),
         logical: 0,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test code")]
+mod tests {
+    use super::*;
+
+    /// Pinned to one HLC.
+    struct At(Hlc);
+
+    impl Clock for At {
+        fn now(&self) -> Hlc {
+            self.0
+        }
+        fn integrate(&self, peer: Hlc) -> Result<Hlc, zslg_time::Error> {
+            Ok(peer)
+        }
+        fn skew_against(&self, _peer: Hlc) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    fn at_ms(ms: u64) -> Hlc {
+        Hlc::from_parts(zslg_time::HlcParts {
+            physical_ms: ms,
+            logical: 0,
+        })
+    }
+
+    #[test]
+    fn next_cutoff_never_proposes_at_or_below_the_committed_cutoff() {
+        let clock = At(at_ms(1_000));
+        let lag = Duration::from_millis(100);
+        // now - lag = 900.
+        assert_eq!(next_cutoff(&clock, lag, None, None), Some(at_ms(900)));
+        assert_eq!(
+            next_cutoff(&clock, lag, None, Some(at_ms(899))),
+            Some(at_ms(900))
+        );
+        // A fresh leader whose clock trails the committed cutoff proposes nothing.
+        assert_eq!(next_cutoff(&clock, lag, None, Some(at_ms(900))), None);
+        assert_eq!(next_cutoff(&clock, lag, None, Some(at_ms(950))), None);
+        // The watermark still bounds it too.
+        assert_eq!(next_cutoff(&clock, lag, Some(at_ms(900)), None), None);
+        assert_eq!(
+            next_cutoff(&clock, lag, Some(at_ms(800)), Some(at_ms(850))),
+            Some(at_ms(900))
+        );
+    }
 }

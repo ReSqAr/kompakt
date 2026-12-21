@@ -91,11 +91,28 @@ impl std::fmt::Debug for HlcGuard {
 }
 
 impl HlcGate {
+    /// A gate with no cutoff: admits every HLC until the first `set_cutoff`.
+    /// Only for a node with no committed cutoff; a restarting node uses
+    /// [`HlcGate::starting_at`].
     #[must_use]
     pub fn new() -> Self {
+        Self::starting_at(None)
+    }
+
+    /// A gate that already enforces `cutoff`: the committed cutoff restored
+    /// from disk.
+    ///
+    /// A restart must not reopen the window below a cutoff this node has
+    /// already drained and reported. Starting empty and leaving the cutoff to
+    /// the [`CutoffApplier`](crate::CutoffApplier) would admit such writes
+    /// until the applier's first `set_cutoff` runs, which is up to the
+    /// scheduler. No guard exists yet, so the cutoff is drained from the
+    /// start.
+    #[must_use]
+    pub fn starting_at(cutoff: Option<Hlc>) -> Self {
         Self {
             current: SyncMutex::new(Arc::new(TrackedHlcCutoff {
-                cutoff: None,
+                cutoff,
                 drained: Arc::new(Notify::new()),
             })),
             set_lock: AsyncMutex::new(()),

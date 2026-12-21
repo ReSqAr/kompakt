@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 metrics-kit = { workspace = true }
 parking_lot = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 zslg-consensus = { workspace = true }
