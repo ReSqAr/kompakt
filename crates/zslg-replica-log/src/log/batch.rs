@@ -130,7 +130,11 @@ impl Committer {
         storage: &Storage,
         staged: &[(LogIndex, Data, Admission)],
         start_max: Option<Hlc>,
+        rows: Option<&dyn zslg_log::StableLogSnapshot>,
     ) -> Result<Option<Hlc>, Error> {
+        if let Some(rows) = rows {
+            return Self::append_indexed(storage, staged, start_max, rows);
+        }
         let cf = storage.cf(REPLICA_LOG_CF)?;
         // No global write lock: batches commit atomically and are ordered at
         // the WAL, so opening one never blocks on another writer.
@@ -160,6 +164,57 @@ impl Committer {
         }
         storage.write(batch)?; // atomic across the batch
         storage.fence()?; // durable — the §8 commit fence
+        Ok(running)
+    }
+
+    /// As [`Self::append_and_flush`], for a log that is an index: the
+    /// payloads go to the local store's rows, and the log keeps one record
+    /// for the whole batch — its entries' ids in order, under the key of the
+    /// last one — in the same atomic, fenced batch. Keyed by the last entry,
+    /// the newest key is still the frontier, and a purge by key still takes
+    /// whole records.
+    ///
+    /// No row is written at or below the stable end — the rows there are the
+    /// stable log, and an entry that arrives this late is not in it — and
+    /// none that the local store already wrote. The stable end is held still
+    /// from the check to the write.
+    fn append_indexed(
+        storage: &Storage,
+        staged: &[(LogIndex, Data, Admission)],
+        start_max: Option<Hlc>,
+        rows: &dyn zslg_log::StableLogSnapshot,
+    ) -> Result<Option<Hlc>, Error> {
+        let cf = storage.cf(REPLICA_LOG_CF)?;
+        let data_cf = storage.cf(super::ROWS_CF)?;
+        let written = rows.written_rows();
+        let have = match written {
+            Some(written) => written.have(staged.iter().map(|(_, data, _)| data.data_id)),
+            None => vec![false; staged.len()],
+        };
+        let mut batch = RocksBatch::new();
+        let mut running = start_max;
+        let mut wrote = Vec::with_capacity(staged.len());
+        let mut ids = Vec::with_capacity(staged.len().saturating_mul(super::VALUE_PREFIX_WIDTH));
+        let held = rows.hold_watermark();
+        let stable_end = rows.row_floor();
+        for ((_, data, _), have) in staged.iter().zip(have) {
+            let hlc = data.data_id.hlc();
+            running = Some(running.map_or(hlc, |cur| cur.max(hlc)));
+            ids.extend_from_slice(&data.data_id.0);
+            if !have && stable_end.is_none_or(|end| hlc > end) {
+                batch.put(&data_cf, data.data_id.0, &data.blob);
+                wrote.push(data.data_id);
+            }
+        }
+        if let (Some((last, _, _)), Some(running)) = (staged.last(), running) {
+            batch.put(&cf, encode_key(*last, running), ids);
+        }
+        storage.write(batch)?;
+        drop(held);
+        if let Some(written) = written {
+            written.record(wrote);
+        }
+        storage.fence()?;
         Ok(running)
     }
 }

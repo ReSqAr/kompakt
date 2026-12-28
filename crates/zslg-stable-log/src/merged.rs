@@ -19,9 +19,15 @@
 //! snapshot is streamed and the rows are made equal to it: what it lacks is
 //! deleted (writes that never converged), what it has is put.
 //!
-//! The integrator must not add a row at or below `end_hlc`. It reads the
-//! watermark and writes its batch under [`Merged::gate`] held shared; an
-//! adoption holds it exclusively from its scan to its commit.
+//! Nobody else may add a row in a range while it is adopted, or below it
+//! afterwards. Writers read [`Merged::floor`] and write under
+//! [`Merged::gate`] held shared, and write no row at or below the floor. An
+//! adoption first raises the floor to the range's end, holding the gate
+//! exclusively for just that — so every write that saw the old floor is in —
+//! and then scans, records and syncs without holding anything. Raising the
+//! floor before knowing whether the range will match is sound: the manifest's
+//! watermark is committed, so a row at or below it that the snapshots lack
+//! will never be stable.
 
 use std::collections::HashSet;
 
@@ -37,10 +43,6 @@ use crate::{Error, STABLE_LOG_CF};
 /// The local store's data rows: `DataId` -> the bare blob.
 pub(crate) const DATA_CF: ColumnFamily = ColumnFamily::new("local_store_data");
 
-/// The most entries adopted without streaming: they are held in memory to be
-/// announced to subscribers.
-const MAX_ADOPTED_AT_ONCE: u64 = 200_000;
-
 /// Where a run of stable entries starts: entry `start` is the first row above
 /// `after`, and the ones that follow it follow it in the rows.
 #[derive(Debug, Clone, Copy)]
@@ -51,8 +53,16 @@ pub(crate) struct Checkpoint {
 
 pub(crate) struct Merged {
     pub(crate) gate: RwLock<()>,
+    /// The stable end, or the end of the range being taken in.
+    pub(crate) floor: SyncMutex<Option<Hlc>>,
     pub(crate) checkpoints: SyncMutex<Vec<Checkpoint>>,
+    pub(crate) written: zslg_log::WrittenRows,
+    /// Half the subscribers' queue depth: see [`adopt`].
+    pub(crate) most_adopted_at_once: u64,
 }
+
+/// How many written rows are remembered: a few seconds of writes.
+pub(crate) const WRITTEN_ROWS: usize = 262_144;
 
 pub(crate) struct Loaded {
     pub(crate) checkpoints: Vec<Checkpoint>,
@@ -161,19 +171,23 @@ pub(crate) struct Adopted {
 pub(crate) enum Adoption {
     /// The manifest holds nothing this log lacks.
     UpToDate,
-    /// The rows above `end_hlc` through the manifest's watermark are exactly
-    /// the snapshots this log lacks. Not yet recorded: see [`commit`].
+    /// The rows above `end_hlc` through `through` are exactly the next
+    /// snapshot this log lacks. Not yet recorded: see [`commit`].
     Matches(Adopted),
     /// They are not, or it cannot be told from the manifest: load the snapshots.
     Load,
 }
 
-/// Compare this node's rows with the manifest's snapshots, by count and digest.
+/// Compare this node's rows with the first snapshot it lacks, by count and
+/// digest. One snapshot at a time, and none of more than `most` entries: a
+/// range is announced to subscribers in one burst, which their queues must
+/// hold.
 pub(crate) fn adopt(
     storage: &Storage,
     end_index: Option<LogIndex>,
     end_hlc: Option<Hlc>,
     manifest: &RaftManifestState,
+    most: u64,
 ) -> Result<Adoption, Error> {
     let Some(target) = manifest.manifest_watermark else {
         return Ok(Adoption::UpToDate);
@@ -193,28 +207,35 @@ pub(crate) fn adopt(
     }
 
     let start = LogIndex::next_after(end_index);
-    let mut expected = start;
-    let (mut count, mut digest) = (0u64, 0u64);
-    for meta in lacking {
-        if meta.start_index != expected || meta.digest == 0 || meta.end_index < meta.start_index {
-            return Ok(Adoption::Load);
+    // Past the last snapshot there is only the watermark to reach, over rows
+    // that must be none. A snapshot that is not the last one ends at its own
+    // last entry: the next one starts above it.
+    let (count, digest, through) = match lacking.as_slice() {
+        [] => (0, 0, target),
+        [meta, rest @ ..] => {
+            if meta.start_index != start || meta.digest == 0 || meta.end_index < meta.start_index {
+                return Ok(Adoption::Load);
+            }
+            let count = meta
+                .end_index
+                .raw()
+                .saturating_sub(meta.start_index.raw())
+                .saturating_add(1);
+            let through = if rest.is_empty() {
+                target
+            } else {
+                meta.end_hlc
+            };
+            (count, meta.digest, through)
         }
-        let entries = meta
-            .end_index
-            .raw()
-            .saturating_sub(meta.start_index.raw())
-            .saturating_add(1);
-        count = count.saturating_add(entries);
-        digest = digest.wrapping_add(meta.digest);
-        expected = LogIndex::next_after(Some(meta.end_index));
-    }
-    if count > MAX_ADOPTED_AT_ONCE {
+    };
+    if count > most || end_hlc.is_some_and(|end| through <= end) {
         return Ok(Adoption::Load);
     }
 
     let mut entries = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
     let (mut seen, mut sum) = (0u64, 0u64);
-    for_each_row(storage, end_hlc, Some(target), &mut |data_id, blob| {
+    for_each_row(storage, end_hlc, Some(through), &mut |data_id, blob| {
         seen = seen.saturating_add(1);
         if seen > count {
             return false;
@@ -232,7 +253,7 @@ pub(crate) fn adopt(
     Ok(Adoption::Matches(Adopted {
         start,
         entries,
-        through: target,
+        through,
     }))
 }
 
@@ -337,6 +358,16 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    /// From now on, no writer adds a row at or below `to`; on return, none
+    /// is still about to.
+    fn raise_floor(&self, to: Hlc) {
+        let _gate = self.merged.gate.write();
+        let mut floor = self.merged.floor.lock();
+        if floor.is_none_or(|floor| to > floor) {
+            *floor = Some(to);
+        }
+    }
+
     /// After a commit: move the log's end and tell the subscribers.
     fn advance(&self, start: LogIndex, after: Option<Hlc>, entries: Vec<Data>, through: Hlc) {
         if let Some(last) = entries.len().checked_sub(1) {
@@ -382,24 +413,28 @@ impl Shared {
     /// Adopt what the manifest holds if this node's rows already are it.
     /// `false`: the snapshots have to be loaded.
     pub(crate) fn adopt(&self, manifest: &RaftManifestState) -> Result<bool, Error> {
-        let _gate = self.merged.gate.write();
-        let (end_index, end_hlc) = (*self.end_index.lock(), *self.end_hlc.lock());
-        match adopt(&self.storage, end_index, end_hlc, manifest)? {
-            Adoption::UpToDate => Ok(true),
-            Adoption::Load => Ok(false),
-            Adoption::Matches(adopted) => {
-                let count = u64::try_from(adopted.entries.len()).unwrap_or(u64::MAX);
-                commit(
-                    &self.storage,
-                    Batch::new(),
-                    adopted.start,
-                    end_hlc,
-                    adopted.through,
-                    count,
-                )?;
-                ADOPTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.advance(adopted.start, end_hlc, adopted.entries, adopted.through);
-                Ok(true)
+        if let Some(target) = manifest.manifest_watermark {
+            self.raise_floor(target);
+        }
+        loop {
+            let (end_index, end_hlc) = (*self.end_index.lock(), *self.end_hlc.lock());
+            let most = self.merged.most_adopted_at_once;
+            match adopt(&self.storage, end_index, end_hlc, manifest, most)? {
+                Adoption::UpToDate => return Ok(true),
+                Adoption::Load => return Ok(false),
+                Adoption::Matches(adopted) => {
+                    let count = u64::try_from(adopted.entries.len()).unwrap_or(u64::MAX);
+                    commit(
+                        &self.storage,
+                        Batch::new(),
+                        adopted.start,
+                        end_hlc,
+                        adopted.through,
+                        count,
+                    )?;
+                    ADOPTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.advance(adopted.start, end_hlc, adopted.entries, adopted.through);
+                }
             }
         }
     }
@@ -445,7 +480,6 @@ impl Shared {
         let Some(first) = chunk.first() else {
             return Ok(0);
         };
-        let _gate = self.merged.gate.write();
         let after = *self.end_hlc.lock();
         let first_hlc = first.data.data_id.hlc();
         if after.is_some_and(|after| first_hlc <= after) {
@@ -454,6 +488,9 @@ impl Shared {
             ))));
         }
         let start = first.global_index;
+        if let Some(last) = chunk.last() {
+            self.raise_floor(last.data.data_id.hlc());
+        }
         let Some(through) = load_chunk(&self.storage, after, chunk)? else {
             return Ok(0);
         };
@@ -467,11 +504,11 @@ impl Shared {
     /// The manifest's watermark is past the last snapshot entry: nothing
     /// stable lies in between, so what this node holds there goes.
     pub(crate) fn settle(&self, through: Hlc) -> Result<(), Error> {
-        let _gate = self.merged.gate.write();
         let after = *self.end_hlc.lock();
         if after.is_some_and(|after| through <= after) {
             return Ok(());
         }
+        self.raise_floor(through);
         let next = LogIndex::next_after(*self.end_index.lock());
         clear(&self.storage, next, after, through)?;
         self.advance(next, after, Vec::new(), through);
@@ -726,6 +763,55 @@ mod tests {
                 .unwrap(),
             "three rows, one of them another write at the same time: the digest tells"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_too_large_to_announce_at_once_is_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = storage(dir.path());
+        let snapshot = [
+            make_data(1, 100, b"a"),
+            make_data(2, 200, b"b"),
+            make_data(3, 300, b"c"),
+        ];
+        put_rows(&storage, &snapshot);
+        // Subscribers queue four events, so two entries at most are adopted.
+        let log = StableLog::open_sized(Arc::clone(&storage), bytesize::nonzero(4), true)
+            .await
+            .unwrap();
+        let state = manifest(0, &snapshot, 350, true);
+        assert!(!log.adopt_manifest(&state).await.unwrap());
+        log.append(stream(0, &snapshot)).await.unwrap();
+        log.record_end_hlc(Hlc(350)).await.unwrap();
+        assert_eq!(log.end_index(), Some(LogIndex(2)));
+        assert_eq!(rows(&storage).len(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snapshots_are_adopted_one_by_one_up_to_the_first_that_differs() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = storage(dir.path());
+        let first = [make_data(1, 100, b"a"), make_data(2, 200, b"b")];
+        let second = [make_data(3, 300, b"c"), make_data(4, 400, b"d")];
+        put_rows(&storage, &first);
+        put_rows(&storage, &second[..1]);
+        let log = open(&storage).await;
+        let mut state = manifest(0, &first, 450, true);
+        state
+            .manifest
+            .extend(manifest(2, &second, 450, true).manifest);
+
+        assert!(
+            !log.adopt_manifest(&state).await.unwrap(),
+            "the second snapshot has an entry this node lacks"
+        );
+        assert_eq!(log.end_index(), Some(LogIndex(1)), "the first is adopted");
+        assert_eq!(log.end_hlc(), Some(Hlc(200)));
+
+        log.append(stream(2, &second)).await.unwrap();
+        log.record_end_hlc(Hlc(450)).await.unwrap();
+        assert_eq!(log.end_index(), Some(LogIndex(3)));
+        assert_eq!(read(&log, None, 3).await.len(), 4);
     }
 
     #[tokio::test(flavor = "multi_thread")]

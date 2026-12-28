@@ -1050,3 +1050,134 @@ fn replica_key_order_matches_tuple_order() {
         prop_assert_eq!(k1.cmp(&k2), (i1, h1).cmp(&(i2, h2)));
     });
 }
+
+/// A storage root with the log's family and the local store's rows.
+fn storage_with_rows(root: &Path) -> Arc<Storage> {
+    let cfs = [REPLICA_LOG_CF, super::ROWS_CF].map(|cf| rocksdb_kit::CfSpec {
+        cf,
+        compress: false,
+    });
+    Storage::open(
+        root,
+        rocksdb_kit::StorageConfig::new(bytesize::ByteSize::from_mib(64)),
+        &cfs,
+    )
+    .expect("open")
+}
+
+fn row(storage: &Storage, id: DataId) -> Option<Bytes> {
+    super::read_row(storage, id).expect("read row")
+}
+
+/// An indexed log stores the id under the index and the payload as the local
+/// store's row, and reads the payload back from the row.
+#[tokio::test]
+async fn an_indexed_log_keeps_the_payload_in_the_row() {
+    use zslg_log::StableLogSnapshot as _;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = storage_with_rows(dir.path());
+    let stable = Arc::new(zslg_log_fake::FakeStableLog::new());
+    stable.record_end_hlc(Hlc(150)).await.expect("stable end");
+    let (store, _flush) = ReplicaLogStore::open_indexed_with_flush(
+        Arc::clone(&storage),
+        CancellationToken::new(),
+        Some(stable),
+    )
+    .await
+    .expect("open");
+
+    // At or below the stable end: the rows there are the stable log, so the
+    // entry gets an index and no row.
+    let late = make_data(1, 100, b"late");
+    // Above it: a row. One of them is deleted afterwards, as the stable log
+    // does with a write that never converged.
+    let kept = make_data(2, 200, b"kept");
+    let dropped = make_data(3, 300, b"dropped");
+    for data in [&late, &kept, &dropped] {
+        store
+            .append(data.clone(), test_guard(Hlc::ZERO))
+            .await
+            .expect("append");
+    }
+
+    let stored: usize = scan_keys(&storage)
+        .expect("keys")
+        .into_iter()
+        .map(|(last, _)| {
+            let (id, more) = get_entry(&storage, last).expect("read").expect("record");
+            id.0.len() + more.len()
+        })
+        .sum();
+    assert_eq!(stored, 3 * 32, "the log holds three ids and no payload");
+    assert_eq!(row(&storage, late.data_id), None);
+    assert_eq!(row(&storage, kept.data_id), Some(kept.blob.clone()));
+
+    let cf = storage.cf(super::ROWS_CF).expect("cf");
+    let mut batch = rocksdb_kit::Batch::new();
+    batch.delete(&cf, dropped.data_id.0);
+    drop(cf);
+    storage.write(batch).expect("delete");
+
+    let read: Vec<(u64, Data)> = Arc::clone(&store)
+        .subscribe_from(None)
+        .into_channel()
+        .items()
+        .take(3)
+        .map(|r| r.map(|(i, d)| (i.raw(), d)).expect("entry"))
+        .collect();
+    let from_the_middle: Vec<u64> = Arc::clone(&store)
+        .subscribe_from(Some(LogIndex(0)))
+        .into_channel()
+        .items()
+        .take(2)
+        .map(|r| r.map(|(i, _)| i.raw()).expect("entry"))
+        .collect();
+    assert_eq!(from_the_middle, vec![1, 2]);
+    let absent = Data {
+        data_id: DataId::ABSENT,
+        blob: Bytes::new(),
+    };
+    assert_eq!(
+        read,
+        vec![(0, absent.clone()), (1, kept), (2, absent)],
+        "a row is read back as the payload; an entry without one is marked absent"
+    );
+}
+
+/// A record of an indexed log holds a whole batch under its last index; a
+/// read may start and end inside one.
+#[test]
+fn an_indexed_read_starts_and_ends_inside_records() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = storage_with_rows(dir.path());
+    let id = |n: u8| DataId([n; 32]);
+    let cf = storage.cf(REPLICA_LOG_CF).expect("cf");
+    let mut batch = rocksdb_kit::Batch::new();
+    // Entries 2, 3, 4, then 5, 6.
+    batch.put(
+        &cf,
+        encode_key(LogIndex(4), Hlc(40)),
+        [id(2).0, id(3).0, id(4).0].concat(),
+    );
+    batch.put(
+        &cf,
+        encode_key(LogIndex(6), Hlc(60)),
+        [id(5).0, id(6).0].concat(),
+    );
+    drop(cf);
+    storage.write(batch).expect("write");
+
+    let read = |from: u64, to: u64| {
+        let mut seen = Vec::new();
+        super::for_each_id(&storage, LogIndex(from), LogIndex(to), &mut |index, id| {
+            seen.push((index.raw(), id));
+            true
+        })
+        .expect("scan");
+        seen
+    };
+    assert_eq!(read(3, 5), vec![(3, id(3)), (4, id(4)), (5, id(5))]);
+    assert_eq!(read(0, 2), vec![(2, id(2))]);
+    assert_eq!(read(6, 9), vec![(6, id(6))]);
+    assert_eq!(read(7, 9), vec![]);
+}

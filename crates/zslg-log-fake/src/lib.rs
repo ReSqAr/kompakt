@@ -35,6 +35,7 @@ pub struct FakeStableLog {
     state: Mutex<State>,
     watermark: Level<Option<Hlc>>,
     watermark_setter: LevelSetter<Option<Hlc>>,
+    written: Option<zslg_log::WrittenRows>,
 }
 
 impl Default for FakeStableLog {
@@ -51,7 +52,16 @@ impl FakeStableLog {
             state: Mutex::new(State::default()),
             watermark,
             watermark_setter,
+            written: None,
         }
+    }
+
+    /// As a log that keeps its entries in the local store's rows does:
+    /// remember which rows were written.
+    #[must_use]
+    pub fn sharing_rows(mut self) -> Self {
+        self.written = Some(zslg_log::WrittenRows::new(1024));
+        self
     }
 
     fn publish(state: &mut State, event: &StableLogEvent) {
@@ -85,6 +95,10 @@ impl StableLogSnapshot for FakeStableLog {
 
     fn end_hlc(&self) -> Option<Hlc> {
         self.state.lock().end_hlc
+    }
+
+    fn written_rows(&self) -> Option<&zslg_log::WrittenRows> {
+        self.written.as_ref()
     }
 
     async fn append(

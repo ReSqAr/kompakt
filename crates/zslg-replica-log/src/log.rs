@@ -59,6 +59,9 @@ use zslg_time::Hlc;
 /// This replica's dense local log.
 pub const REPLICA_LOG_CF: ColumnFamily = ColumnFamily::new("replica_log");
 
+/// The local store's data rows, where an indexed log keeps its payloads.
+pub(crate) const ROWS_CF: ColumnFamily = ColumnFamily::new("local_store_data");
+
 /// Headroom for the non-payload part of a record (the 16-byte key, the value's
 /// 32-byte `data_id` prefix, and RocksDB's per-record framing — well under
 /// 1 KiB). A blob above the payload cap minus this is rejected per-write here
@@ -77,14 +80,22 @@ mod scan;
 
 pub(crate) use self::batch::{BatchBuilder, Committer};
 pub(crate) use self::codec::{
-    decode_key, decode_value, encode_key, encode_primary, missing_value, truncated_value,
-    undecodable,
+    VALUE_PREFIX_WIDTH, decode_key, decode_value, encode_key, encode_primary, missing_value,
+    truncated_value, undecodable,
 };
 pub(crate) use self::flush::ReplicaSeam;
 pub use self::flush::flush_loop;
 pub(crate) use self::frontier::Frontier;
 pub use self::frontier::PendingWrite;
-pub(crate) use self::scan::{for_each_entry, newest_live_entry, purge_boundary};
+pub(crate) use self::scan::{for_each_entry, for_each_id, newest_live_entry, purge_boundary};
+
+/// The payload of an indexed entry: the local store's row for its id.
+fn read_row(storage: &Storage, data_id: zslg_log::DataId) -> Result<Option<bytes::Bytes>, Error> {
+    let cf = storage.cf(ROWS_CF)?;
+    Ok(storage
+        .get_pinned(&cf, data_id.0)?
+        .map(|row| bytes::Bytes::copy_from_slice(&row)))
+}
 
 /// Test-only seam that widens the historic→live handover window.
 ///
@@ -126,6 +137,9 @@ pub struct ReplicaLogStore {
     subscribe_channel_capacity: usize,
     /// Max records drained into one append + fsync.
     max_flush_batch: usize,
+    /// Set when the log is an index: it stores only each entry's id, and the
+    /// payload lives in the local store's row, which this stable log guards.
+    rows: Option<Arc<dyn zslg_log::StableLogSnapshot>>,
 }
 
 impl ReplicaLogStore {
@@ -134,14 +148,29 @@ impl ReplicaLogStore {
         write_tx: crossbeam_channel::Sender<PendingWrite>,
         config: &crate::ReplicaLogConfig,
     ) -> Result<Self, Error> {
-        Self::open_sized(
+        Self::open_indexed(storage, write_tx, config, None).await
+    }
+
+    /// As [`Self::open`]; with `rows`, the log is an index over the local
+    /// store's rows (which must be in the same `storage`): it stores each
+    /// entry's id and writes the payload as the row. `rows` is the stable log
+    /// that keeps its entries in those rows.
+    pub async fn open_indexed(
+        storage: Arc<Storage>,
+        write_tx: crossbeam_channel::Sender<PendingWrite>,
+        config: &crate::ReplicaLogConfig,
+        rows: Option<Arc<dyn zslg_log::StableLogSnapshot>>,
+    ) -> Result<Self, Error> {
+        let mut store = Self::open_sized(
             storage,
             write_tx,
             config.subscribe_channel_capacity.get(),
             config.max_flush_batch.get(),
         )
-        .await
-        .inspect(|store| store.live.set_linger(config.live_tail_linger))
+        .await?;
+        store.live.set_linger(config.live_tail_linger);
+        store.rows = rows;
+        Ok(store)
     }
 
     /// As [`Self::open`], with the two queue sizes supplied rather than taken
@@ -192,6 +221,7 @@ impl ReplicaLogStore {
             write_tx,
             subscribe_channel_capacity,
             max_flush_batch,
+            rows: None,
         })
     }
 
@@ -203,17 +233,19 @@ impl ReplicaLogStore {
         storage: Arc<Storage>,
         cancel: CancellationToken,
     ) -> Result<(Arc<Self>, tokio::task::JoinHandle<Result<(), Error>>), Error> {
+        Self::open_indexed_with_flush(storage, cancel, None).await
+    }
+
+    /// As [`Self::open_with_flush`], for [`Self::open_indexed`].
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn open_indexed_with_flush(
+        storage: Arc<Storage>,
+        cancel: CancellationToken,
+        rows: Option<Arc<dyn zslg_log::StableLogSnapshot>>,
+    ) -> Result<(Arc<Self>, tokio::task::JoinHandle<Result<(), Error>>), Error> {
         let sizing = crate::ReplicaLogConfig::for_test(zslg_consensus::NodeId::new_v4());
         let (write_tx, write_rx) = crossbeam_channel::bounded(sizing.write_channel_capacity.get());
-        let store = Arc::new(
-            Self::open_sized(
-                storage,
-                write_tx,
-                sizing.subscribe_channel_capacity.get(),
-                sizing.max_flush_batch.get(),
-            )
-            .await?,
-        );
+        let store = Arc::new(Self::open_indexed(storage, write_tx, &sizing, rows).await?);
         let weak = Arc::downgrade(&store);
         let handle = tokio::spawn(flush_loop(weak, write_rx, cancel));
         Ok((store, handle))
@@ -237,6 +269,7 @@ impl ReplicaLogStore {
     ) -> Channel<Result<(LogIndex, Data), Error>, crossbeam_combinators::Finite> {
         debug_assert!(from <= to);
         let storage = Arc::clone(&self.storage);
+        let indexed = self.rows.is_some();
         Channel::produce_blocking(
             self.subscribe_channel_capacity,
             "replica historic tail",
@@ -245,10 +278,29 @@ impl ReplicaLogStore {
                 // block for the duration of the call, and this `Data` is sent
                 // onward, so it takes an owned copy — the copy happens only
                 // here, where the value outlives the iterator.
-                let scan = for_each_entry(&storage, from, to, &mut |idx, data_id, payload| {
-                    let blob = bytes::Bytes::copy_from_slice(payload);
-                    feed.send(Ok((idx, Data { data_id, blob }))).is_ok()
-                });
+                let scan = if indexed {
+                    for_each_id(&storage, from, to, &mut |idx, data_id| {
+                        let data = match read_row(&storage, data_id) {
+                            Ok(Some(blob)) => Data { data_id, blob },
+                            // The stable log passed this entry without taking
+                            // it; there is nothing to hand on but its index.
+                            Ok(None) => Data {
+                                data_id: zslg_log::DataId::ABSENT,
+                                blob: bytes::Bytes::new(),
+                            },
+                            Err(e) => {
+                                let _ = feed.send(Err(e));
+                                return false;
+                            }
+                        };
+                        feed.send(Ok((idx, data))).is_ok()
+                    })
+                } else {
+                    for_each_entry(&storage, from, to, &mut |idx, data_id, payload| {
+                        let blob = bytes::Bytes::copy_from_slice(payload);
+                        feed.send(Ok((idx, Data { data_id, blob }))).is_ok()
+                    })
+                };
                 if let Err(e) = scan {
                     let _ = feed.send(Err(e));
                 }

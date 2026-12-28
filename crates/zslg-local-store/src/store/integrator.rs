@@ -155,7 +155,7 @@ impl BatchIntegrator {
         // Held until the batch is committed: a log that keeps its stable
         // entries in these rows must not gain one at or below its end.
         let _held = store.stable_log.hold_watermark();
-        let end_hlc = store.stable_log.end_hlc();
+        let end_hlc = store.stable_log.row_floor();
         let mut sub_cursors: HashMap<NodeId, LogIndex> = HashMap::new();
         // Staged data rows: the id (which is the primary, and whose HLC is the
         // secondary) and the bare blob. `Data` is `{ data_id, blob }`, so
@@ -187,6 +187,9 @@ impl BatchIntegrator {
                 .and_modify(|m| *m = (*m).max(idx))
                 .or_insert(idx);
 
+            if rec.data_id == DataId::ABSENT {
+                return Ok(());
+            }
             let rec_hlc = rec.data_id.hlc();
             if end_hlc.is_some_and(|wm| rec_hlc <= wm) {
                 skipped_stale = skipped_stale.saturating_add(1);
@@ -261,7 +264,22 @@ impl BatchIntegrator {
                     "induced append failure (test)".into(),
                 )));
             }
-            commit_batch(store, &data_rows, &sub_cursors)?;
+            // Rows the replica log wrote with its own entry are not written
+            // again, only announced.
+            match store.stable_log.written_rows() {
+                None => commit_batch(store, &data_rows, &sub_cursors)?,
+                Some(written) => {
+                    let have = written.have(data_rows.iter().map(|(id, _)| *id));
+                    let lacking: Vec<(DataId, Bytes)> = data_rows
+                        .iter()
+                        .zip(have)
+                        .filter(|(_, have)| !have)
+                        .map(|(row, _)| row.clone())
+                        .collect();
+                    commit_batch(store, &lacking, &sub_cursors)?;
+                    written.record(lacking.into_iter().map(|(id, _)| id));
+                }
+            }
             // THE FENCE: only ids whose data is now in the DB are remembered. A
             // failed write returned above, leaving the filter untouched, so the
             // retry writes them.

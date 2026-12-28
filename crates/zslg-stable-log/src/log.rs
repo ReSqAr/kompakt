@@ -125,7 +125,11 @@ impl StableLog {
                 .to_storage("merged stable log recovery panicked")??;
             let merged = crate::merged::Merged {
                 gate: parking_lot::RwLock::new(()),
+                floor: SyncMutex::new(loaded.end_hlc),
                 checkpoints: SyncMutex::new(loaded.checkpoints),
+                written: zslg_log::WrittenRows::new(crate::merged::WRITTEN_ROWS),
+                most_adopted_at_once: u64::try_from(subscriber_queue_capacity.get() / 2)
+                    .unwrap_or(u64::MAX),
             };
             (
                 loaded.end_index,
@@ -381,6 +385,17 @@ impl zslg_log::StableLogSnapshot for StableLog {
     fn hold_watermark(&self) -> Option<Box<dyn zslg_log::Held + '_>> {
         let merged = self.merged.as_ref()?;
         Some(Box::new(merged.gate.read()))
+    }
+
+    fn row_floor(&self) -> Option<Hlc> {
+        match &self.merged {
+            Some(merged) => *merged.floor.lock(),
+            None => self.end_hlc(),
+        }
+    }
+
+    fn written_rows(&self) -> Option<&zslg_log::WrittenRows> {
+        self.merged.as_ref().map(|merged| &merged.written)
     }
 
     fn set_purge_threshold(&self, hlc_threshold: Hlc) -> Result<(), zslg_log::Error> {

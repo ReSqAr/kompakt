@@ -886,3 +886,76 @@ async fn local_store_subscription_cursor_persists_across_reopen() {
     drop(store);
     worker.stop().await;
 }
+
+/// With a replica log that writes the rows itself, the store announces such
+/// an entry and moves its cursor, but does not write the row again; and an
+/// entry the replica no longer holds only moves the cursor.
+#[tokio::test]
+async fn a_row_the_replica_log_wrote_is_announced_not_written_again() {
+    use futures::TryStreamExt as _;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = crate::testing::open_storage(dir.path()).expect("open storage");
+    let stable = Arc::new(zslg_log_fake::FakeStableLog::new().sharing_rows());
+    let (store, rx) = create_local_store(
+        &crate::LocalStoreConfig::for_test(),
+        storage,
+        stable.clone(),
+    )
+    .await
+    .expect("create");
+    tokio::spawn(run_integrate_worker(
+        Arc::downgrade(&store),
+        rx,
+        CancellationToken::new(),
+    ));
+    let mut unstable = store.subscribe_unstable();
+
+    let by_the_log = make_data(1, 100, b"written by the replica log");
+    let by_the_store = make_data(2, 200, b"written here");
+    let absent = Data {
+        data_id: DataId::ABSENT,
+        blob: Bytes::new(),
+    };
+    stable
+        .written_rows()
+        .expect("sharing rows")
+        .record([by_the_log.data_id]);
+    integrate_batch(
+        &store,
+        upstream(1),
+        vec![
+            (LogIndex(0), by_the_log.clone()),
+            (LogIndex(1), by_the_store.clone()),
+            (LogIndex(2), absent),
+        ],
+    )
+    .await
+    .expect("integrate");
+
+    let rows: Vec<Data> = store
+        .stream_above_hlc(None)
+        .into_test_stream()
+        .try_collect()
+        .await
+        .expect("ok");
+    assert_eq!(
+        rows,
+        vec![by_the_store.clone()],
+        "only the row nobody had written is written; nothing for the absent entry"
+    );
+    let announced: Vec<Data> = (0..2).map(|_| unstable.recv().expect("event")).collect();
+    assert_eq!(announced, vec![by_the_log, by_the_store.clone()]);
+    assert_eq!(
+        store.subscription_cursor(upstream(1)).await.expect("ok"),
+        Some(LogIndex(2)),
+        "the cursor passes all three"
+    );
+    assert_eq!(
+        stable
+            .written_rows()
+            .expect("sharing rows")
+            .have([by_the_store.data_id]),
+        [true],
+        "and the replica log is told of the row written here"
+    );
+}

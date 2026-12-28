@@ -94,6 +94,10 @@ pub struct ReplicaNodeConfig {
     pub replica_log_live_tail_linger: Duration,
     /// See [`zslg_learner::StableLogConfig::merged`].
     pub stable_log_merged: bool,
+    /// Keep the replica log's payloads in the local store's rows, and only
+    /// each entry's id under its index. Takes effect only with
+    /// `stable_log_merged`, which is what keeps those rows from being purged.
+    pub replica_log_indexed: bool,
     pub learner_fetch_sweep_interval: Duration,
     pub learner_purge_grace_period: Duration,
     pub learner_local_store_flush_interval: Duration,
@@ -206,6 +210,7 @@ impl ReplicaNodeConfig {
             replica_log_max_flush_batch: bytesize::nonzero(1024),
             replica_log_live_tail_linger: Duration::ZERO,
             stable_log_merged: false,
+            replica_log_indexed: false,
             learner_fetch_sweep_interval: Duration::from_secs(2),
             learner_purge_grace_period: Duration::from_secs(5 * 60),
             learner_local_store_flush_interval: Duration::from_secs(1),

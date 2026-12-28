@@ -111,10 +111,24 @@ pub trait StableLogSnapshot: Send + Sync + 'static {
         Ok(false)
     }
 
-    /// Hold [`end_hlc`](Self::end_hlc) still while the returned guard lives.
-    /// A writer that must not add anything at or below it reads it and writes
-    /// under the guard. `None`: this log has no need of that.
+    /// Hold [`row_floor`](Self::row_floor) still while the returned guard
+    /// lives. A writer that must not add anything at or below it reads it
+    /// and writes under the guard. `None`: this log has no need of that.
     fn hold_watermark(&self) -> Option<Box<dyn Held + '_>> {
+        None
+    }
+
+    /// No row may be written to the local store at or below this. It is
+    /// [`end_hlc`](Self::end_hlc), or ahead of it while the log is taking in
+    /// a range: what the manifest has passed is settled before it is loaded.
+    fn row_floor(&self) -> Option<Hlc> {
+        self.end_hlc()
+    }
+
+    /// Set by a log that keeps its entries in the local store's rows: which
+    /// of those rows were lately written, so that the replica log and the
+    /// local store do not both write one.
+    fn written_rows(&self) -> Option<&crate::WrittenRows> {
         None
     }
 }

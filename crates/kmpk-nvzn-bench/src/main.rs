@@ -142,6 +142,9 @@ struct Args {
     /// zslg: keep the stable log in the local store's rows instead of a copy.
     #[arg(long)]
     merged: bool,
+    /// zslg, with --merged: keep the replica log's payloads in those rows too.
+    #[arg(long)]
+    indexed: bool,
     /// Record and print the timings of the path that builds the stable log.
     #[arg(long)]
     timings: bool,
@@ -290,8 +293,10 @@ async fn start_zslg(args: &Args, root: &Path, rig: &mut Rig) -> Vec<Node> {
         }
         cfg.replica_log_live_tail_linger = Duration::from_micros(args.live_linger_us);
         cfg.stable_log_merged = args.merged;
+        cfg.replica_log_indexed = args.indexed;
         if args.merged {
-            // An adopted range is announced to subscribers in one burst.
+            // A snapshot is adopted without loading only if it is at most
+            // half this many entries: it is announced in one burst.
             cfg.stable_log_subscriber_queue_capacity = bytesize::nonzero(65_536);
         }
         cfg.storage_max_open_files = args.log_open_files;
@@ -629,6 +634,8 @@ async fn main() {
         println!(
             "  merged stable log: {adopted} ranges adopted without loading, {loaded} chunks loaded"
         );
+        let (written, spared) = zslg_log::WrittenRows::totals();
+        println!("  rows, all nodes: {written} written, {spared} writes spared");
     }
     if let Some(timings) = &timings {
         timings.print();

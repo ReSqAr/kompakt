@@ -29,6 +29,7 @@ pub(crate) async fn spawn_replica<E>(
     hlc_cutoff: &Arc<HlcGate>,
     storage: Arc<rocksdb_kit::Storage>,
     config: &ReplicaLogConfig,
+    rows: Option<Arc<dyn zslg_log::StableLogSnapshot>>,
     shutdown: &mut Shutdown<E>,
     peers: Arc<dyn PeersWatcher>,
 ) -> Result<Arc<ReplicaService>, Error>
@@ -49,7 +50,7 @@ where
     // queue lets one thread turn N writes into one append, one fsync and one
     // pass over the subscribers.
     let (write_tx, write_rx) = crossbeam_channel::bounded(config.write_channel_capacity.get());
-    let replica_log_store = ReplicaLogStore::open(storage, write_tx, config).await?;
+    let replica_log_store = ReplicaLogStore::open_indexed(storage, write_tx, config, rows).await?;
     let replica_log = Arc::new(replica_log_store);
     let log_port: Arc<dyn zslg_log::ReplicaLog> = replica_log.clone();
 

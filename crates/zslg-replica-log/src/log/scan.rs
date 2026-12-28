@@ -1,8 +1,8 @@
 //! Reads over the replica-log column family: the newest entry, the purge boundary, range scans.
 
 use super::{
-    REPLICA_LOG_CF, decode_key, decode_value, encode_primary, missing_value, truncated_value,
-    undecodable,
+    REPLICA_LOG_CF, VALUE_PREFIX_WIDTH, decode_key, decode_value, encode_primary, missing_value,
+    truncated_value, undecodable,
 };
 use crate::Error;
 use rocksdb_kit::Storage;
@@ -102,6 +102,48 @@ pub(crate) fn for_each_entry(
     it.status().map_err(|e| {
         Error::Log(LogError::Storage(format!(
             "rocksdb scan (replica log): {e}"
+        )))
+    })
+}
+
+/// As [`for_each_entry`], over an indexed log: each record holds the ids of
+/// one batch, in order, under the key of its last entry — so the first
+/// record at or after `from` is the one that holds it.
+pub(crate) fn for_each_id(
+    storage: &Storage,
+    from: LogIndex,
+    to: LogIndex,
+    sink: &mut dyn FnMut(LogIndex, DataId) -> bool,
+) -> Result<(), Error> {
+    let cf = storage.cf(REPLICA_LOG_CF)?;
+    let mut it = storage.scan(&cf);
+    it.seek(encode_primary(from));
+    while let Some(key) = it.key() {
+        let (last, _running_max) = decode_key(key).ok_or_else(|| undecodable(key))?;
+        let Some(value) = it.value() else {
+            return Err(missing_value(key));
+        };
+        let (ids, rest) = value.as_chunks::<VALUE_PREFIX_WIDTH>();
+        let before_last = u64::try_from(ids.len())
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| last.raw().checked_sub(n));
+        let (Some(first), true) = (before_last, rest.is_empty()) else {
+            return Err(truncated_value(key, value.len()));
+        };
+        for (index, id) in (first..).map(LogIndex).zip(ids) {
+            if index > to {
+                return Ok(());
+            }
+            if index >= from && !sink(index, DataId(*id)) {
+                return Ok(());
+            }
+        }
+        it.next();
+    }
+    it.status().map_err(|e| {
+        Error::Log(LogError::Storage(format!(
+            "rocksdb scan (indexed replica log): {e}"
         )))
     })
 }

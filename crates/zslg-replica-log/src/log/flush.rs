@@ -216,7 +216,12 @@ pub(crate) fn flush_one_batch_blocking(
     });
 
     let commit_t0 = std::time::Instant::now();
-    match Committer::append_and_flush(&store.storage, &batch.staged, store.frontier.max_hlc()) {
+    match Committer::append_and_flush(
+        &store.storage,
+        &batch.staged,
+        store.frontier.max_hlc(),
+        store.rows.as_deref(),
+    ) {
         Ok(committed_max) => {
             metrics::replica_log_commit_elapsed(commit_t0.elapsed());
             let postcommit_probe = metrics::replica_append_postcommit_probe();

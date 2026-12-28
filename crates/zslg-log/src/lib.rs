@@ -17,6 +17,7 @@ mod replica_log;
 mod stable_archive;
 mod stable_log;
 mod writer;
+mod written_rows;
 
 pub use local_store_mut::LocalStoreMut;
 pub use local_store_view::{LocalStoreStream, LocalStoreView};
@@ -28,6 +29,7 @@ pub use replica_log::{Completion, ReplicaLog};
 pub use stable_archive::{ArchiveBounds, ArchiveStream, ArchiveUpperBound, StableArchiveReader};
 pub use stable_log::{Held, StableLogSnapshot};
 pub use writer::Writer;
+pub use written_rows::WrittenRows;
 pub use zslg_log_types::metrics;
 pub use zslg_log_types::{
     Data, DataId, LogError, LogIndex, SnapshotEntry, StableLogEvent, ToCodec, ToStorage,

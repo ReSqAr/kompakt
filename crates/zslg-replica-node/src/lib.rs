@@ -434,6 +434,10 @@ impl ReplicaNode {
             &hlc_gate,
             storage.clone(),
             &config.replica_log_config(node_id),
+            (config.replica_log_indexed && config.stable_log_merged).then(|| {
+                let rows: Arc<dyn zslg_log::StableLogSnapshot> = stable_log.clone();
+                rows
+            }),
             &mut shutdown,
             config.peers_watcher(),
         )

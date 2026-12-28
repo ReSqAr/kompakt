@@ -23,6 +23,12 @@ use zslg_time_types::{HasHlc, Hlc};
 pub struct DataId(pub [u8; 32]);
 
 impl DataId {
+    /// Stands in a replica log's stream for an entry the replica no longer
+    /// holds: one that the stable log passed without taking. A subscriber
+    /// moves its cursor past it and keeps nothing. No entry has this id: its
+    /// time is the end of time.
+    pub const ABSENT: Self = Self([0xFF; 32]);
+
     /// Assemble from an HLC, the originating node, and a random tiebreaker.
     /// Argument order matches the byte layout: HLC, then NodeId, then random.
     #[must_use]
