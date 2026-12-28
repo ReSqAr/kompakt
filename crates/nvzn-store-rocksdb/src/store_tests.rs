@@ -531,3 +531,69 @@ fn rows_at_hand_never_change_what_a_transaction_reads() {
         assert_eq!(seen[0], seen[1], "round {round}");
     }
 }
+
+/// A probing transaction reads nothing and says which rows it was asked
+/// for; fetching those puts them at hand. Doing both before every
+/// transaction changes nothing a transaction reads.
+#[test]
+fn probing_and_prefetching_never_change_what_a_transaction_reads() {
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let plain = crate::RocksDBStore::new(&StoreConfig::new(dirs.0.path())).unwrap();
+    let mut config = StoreConfig::new(dirs.1.path());
+    config.row_cache = zslg::ByteSize::from_kib(4);
+    let fetching = crate::RocksDBStore::new(&config).unwrap();
+
+    let pid = |n: u64| ProjectionId::from_u128(u128::from(n));
+    let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut draw = |below: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % below
+    };
+    let mut asked_in_all = 0usize;
+    for round in 0..300u64 {
+        let ops: Vec<(u64, u64, u64)> = (0..20).map(|_| (draw(4), draw(40), draw(1000))).collect();
+        let run = |txn: &mut WriteTransactionImpl<'_>| {
+            let mut reads = Vec::new();
+            for &(op, key, value) in &ops {
+                match op {
+                    0 => txn.set_raw(tenant_id(), PTID, pid(key), None).unwrap(),
+                    1 => {
+                        let row = Bytes::from(vec![u8::try_from(value % 251).unwrap(); 100]);
+                        txn.set_raw(tenant_id(), PTID, pid(key), Some(row)).unwrap();
+                    }
+                    _ => reads.push(txn.get_raw(tenant_id(), PTID, pid(key)).unwrap()),
+                }
+            }
+            reads
+        };
+
+        let mut probe = fetching.write().unwrap().probing();
+        run(&mut probe);
+        let asked = probe.asked();
+        asked_in_all += asked.len();
+        fetching.prefetch(&asked).unwrap();
+        if let Some(key) = asked.last() {
+            assert!(
+                fetching.recall(key).is_some(),
+                "round {round}: a fetched row is at hand"
+            );
+        }
+
+        // One fate for both stores: dropped, or committed.
+        let dropped = draw(10) == 0;
+        let mut seen = Vec::new();
+        for store in [&plain, &fetching] {
+            let mut txn = store.write().unwrap();
+            seen.push(run(&mut txn));
+            if dropped {
+                drop(txn);
+            } else {
+                txn.commit(Watermark::default()).unwrap();
+            }
+        }
+        assert_eq!(seen[0], seen[1], "round {round}");
+    }
+    assert!(asked_in_all > 300, "the probe found rows to fetch");
+}

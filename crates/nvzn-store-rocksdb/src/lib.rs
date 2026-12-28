@@ -504,6 +504,27 @@ impl Store for RocksDBStore {
         }
     }
 
+    fn prefetch(&self, keys: &[RowKey]) -> Result<(), Error> {
+        let Some(rows) = &self.rows else {
+            return Ok(());
+        };
+        let mut wanted: Vec<rows::Key> = keys
+            .iter()
+            .map(|&(tenant_id, ptid, pid)| encode_store_key(tenant_id, ptid, pid))
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let found = self
+            .db
+            .batched_multi_get_cf(self.store_cf()?, &wanted, true);
+        let mut rows = rows.lock().unwrap_or_else(PoisonError::into_inner);
+        for (key, value) in wanted.into_iter().zip(found) {
+            let value = value?.map(|v| Bytes::copy_from_slice(&v));
+            rows.put(key, value);
+        }
+        Ok(())
+    }
+
     fn flush(&self) -> Result<(), Error> {
         // Sampled before the dirty check: compaction moves SST sizes with no
         // write in sight, and this is the store's one periodic tick.

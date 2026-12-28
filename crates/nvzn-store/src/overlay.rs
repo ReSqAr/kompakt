@@ -39,6 +39,9 @@ pub struct WriteTransactionImpl<'a> {
     /// A transaction that will not be committed, and may read a state older
     /// than the last commit: what it reads is not worth remembering.
     speculative: bool,
+    /// Set when the transaction only finds out which rows would be read:
+    /// the keys it was asked for and did not have at hand.
+    asked: Option<std::sync::Mutex<Vec<crate::RowKey>>>,
 }
 
 impl<'a> WriteTransactionImpl<'a> {
@@ -50,6 +53,7 @@ impl<'a> WriteTransactionImpl<'a> {
             overlay_index: Default::default(),
             staged: 0,
             speculative: false,
+            asked: None,
         }
     }
 
@@ -64,6 +68,29 @@ impl<'a> WriteTransactionImpl<'a> {
     /// What the transaction holds in memory until it commits, estimated: every
     /// staged row's payload and key, every staged index entry. A row staged
     /// twice counts once, at its last payload.
+    /// A transaction that reads nothing from the store: a row it does not
+    /// have at hand reads as absent and its key is noted. For finding out
+    /// which rows a run of events will read; what it writes is thrown away.
+    #[must_use]
+    pub fn probing(mut self) -> Self {
+        self.speculative = true;
+        self.asked = Some(std::sync::Mutex::default());
+        self
+    }
+
+    /// The rows a [`probing`](Self::probing) transaction was asked for and
+    /// did not have at hand.
+    #[must_use]
+    pub fn asked(self) -> Vec<crate::RowKey> {
+        self.asked
+            .map(|asked| {
+                asked
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            })
+            .unwrap_or_default()
+    }
+
     #[must_use]
     pub fn staged_bytes(&self) -> usize {
         self.staged
@@ -114,6 +141,13 @@ impl<'a> ReadTransaction for WriteTransactionImpl<'a> {
                 let key = (tenant_id, ptid, pid);
                 if let Some(known) = self.store.recall(&key) {
                     return Ok(known);
+                }
+                if let Some(asked) = &self.asked {
+                    asked
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(key);
+                    return Ok(None);
                 }
                 let read = self.read_txn.get_raw(tenant_id, ptid, pid)?;
                 if !self.speculative {

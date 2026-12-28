@@ -95,6 +95,8 @@ pub struct Dispatcher {
     fold_commit: usize,
     /// [`StoreConfig::fold_readers`].
     fold_readers: usize,
+    /// [`StoreConfig::fold_prefetch`], and a row cache to fetch into.
+    fold_prefetch: bool,
     fold_state: FoldState,
     /// Cloned into every reader; dropped when the fold starts.
     subscriptions: Subscriptions,
@@ -117,6 +119,7 @@ impl Dispatcher {
             Self::from_db(store, writer, reader, config.flush_interval, shutdown).await?;
         dispatcher.fold_commit = config.fold_commit_bytes();
         dispatcher.fold_readers = config.fold_readers;
+        dispatcher.fold_prefetch = config.fold_prefetch && config.row_cache.as_u64() > 0;
         Ok(dispatcher)
     }
 
@@ -191,6 +194,7 @@ impl Dispatcher {
                 .try_into()
                 .unwrap_or(usize::MAX),
             fold_readers: 0,
+            fold_prefetch: false,
             fold_state: FoldState::new(shutdown.child_token()),
             subscriptions,
             subscribers,

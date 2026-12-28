@@ -45,6 +45,11 @@ pub struct StoreConfig {
     /// blocks the fold is about to read are in memory when it gets there.
     /// Zero, the default, reads nothing ahead.
     pub fold_readers: usize,
+    /// Before folding a burst of entries, find out which rows they read and
+    /// fetch those not at hand in one batched read. Needs `row_cache`, which
+    /// is where the rows are put; without it nothing is fetched. On by
+    /// default.
+    pub fold_prefetch: bool,
 
     pub write_buffer: Option<ByteSize>,
     pub target_file_size: Option<ByteSize>,
@@ -65,6 +70,7 @@ impl StoreConfig {
             compression: true,
             row_cache: ByteSize::from_mib(0),
             fold_readers: 0,
+            fold_prefetch: true,
             write_buffer: None,
             target_file_size: None,
             max_total_wal: None,

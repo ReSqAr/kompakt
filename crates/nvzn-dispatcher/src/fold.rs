@@ -78,6 +78,7 @@ pub(super) struct FoldInputs {
     pub(super) fold_commit: usize,
     /// [`StoreConfig::fold_readers`](crate::StoreConfig::fold_readers).
     pub(super) readers: usize,
+    pub(super) prefetch: bool,
     /// Entries taken off the log and read ahead, not yet folded.
     pub(super) pending: VecDeque<LogItem>,
 }
@@ -167,13 +168,17 @@ impl FoldInputs {
                 return Err(ended(ch.end_reason()));
             };
             self.pending.push_back(first);
-            if self.readers > 0 {
+            if self.prefetch || self.readers > 0 {
                 while self.pending.len() < BURST
                     && let Some(item) = ch.try_recv()
                 {
                     self.pending.push_back(item);
                 }
-                self.read_ahead();
+                if self.prefetch {
+                    self.prefetch();
+                } else {
+                    self.read_ahead();
+                }
             }
         }
         self.fold_batch(ch)
@@ -181,6 +186,28 @@ impl FoldInputs {
 
     /// Have the readers do, early and in parallel, the reads the fold is
     /// about to do for `pending`.
+    /// Find out which rows the pending events will read and bring them to
+    /// hand in one read, on this thread. A hint only: an event whose reads
+    /// depend on what it read first is found out only as far as that.
+    fn prefetch(&self) {
+        if self.pending.len() < WORTH_READING_AHEAD {
+            return;
+        }
+        let Some(store) = self.store.upgrade() else {
+            return;
+        };
+        let Ok(txn) = store.write() else {
+            return;
+        };
+        let mut txn = txn.probing();
+        for item in &self.pending {
+            if let Ok(StableLogEvent::Appended { data, .. }) = item {
+                let _ = read_for(&self.handlers, &mut txn, &data.blob);
+            }
+        }
+        let _ = store.prefetch(&txn.asked());
+    }
+
     fn read_ahead(&self) {
         let blobs: Vec<&Bytes> = self
             .pending
@@ -247,7 +274,7 @@ impl FoldInputs {
             }
             if txn.staged_bytes() < self.fold_commit {
                 next = self.pending.pop_front();
-                if next.is_none() && self.readers == 0 {
+                if next.is_none() && self.readers == 0 && !self.prefetch {
                     next = ch.try_recv();
                 }
             }

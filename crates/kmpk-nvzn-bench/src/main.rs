@@ -161,6 +161,9 @@ struct Args {
     /// Memory for each node's projection store, MiB.
     #[arg(long, default_value_t = 32)]
     rows_memory_mib: u64,
+    /// Fold each burst without first fetching its rows in one batched read.
+    #[arg(long)]
+    no_fold_prefetch: bool,
     /// Memory for rows each fold keeps at hand, MiB.
     #[arg(long, default_value_t = 0)]
     row_cache_mib: u64,
@@ -196,6 +199,7 @@ async fn fold_on(
     config.memory = ByteSize::from_mib(args.rows_memory_mib);
     config.row_cache = ByteSize::from_mib(args.row_cache_mib);
     config.fold_readers = args.fold_readers;
+    config.fold_prefetch = !args.no_fold_prefetch;
     config.max_open_files = args.open_files;
     let log = Arc::clone(&reader);
     let mut dispatcher = Dispatcher::new(&config, writer, reader, token)

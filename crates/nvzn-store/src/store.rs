@@ -76,6 +76,13 @@ pub trait Store: Send + Sync + 'static {
     /// the state as of the last commit: a store with one writer, which the
     /// fold is, reads nothing else through its write transaction.
     fn remember(&self, _key: RowKey, _value: Option<&Bytes>) {}
+
+    /// Bring the committed values of these rows to hand in one read, so that
+    /// [`recall`](Self::recall) has them. Same condition as `remember`: only
+    /// the single writer calls it, between its commits.
+    fn prefetch(&self, _keys: &[RowKey]) -> Result<(), Error> {
+        Ok(())
+    }
     fn reset(&self) -> Result<(), Error>;
 }
 
