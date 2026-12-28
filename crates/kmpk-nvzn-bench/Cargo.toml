@@ -8,6 +8,7 @@ description = "nvzn on kmpk: the log ports nvzn folds from, served by a kmpk nod
 publish = false
 
 [dependencies]
+metrics = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 bytesize = { workspace = true }

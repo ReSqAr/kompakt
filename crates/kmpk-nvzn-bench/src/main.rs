@@ -15,6 +15,8 @@
 )]
 #![allow(unused_crate_dependencies, reason = "shared with the library half")]
 
+mod timings;
+
 use bytesize::ByteSize;
 use clap::{Parser, ValueEnum};
 use futures::FutureExt;
@@ -137,6 +139,9 @@ struct Args {
     /// what its subscribers are woken for.
     #[arg(long, default_value_t = 0)]
     live_linger_us: u64,
+    /// Record and print the timings of the path that builds the stable log.
+    #[arg(long)]
+    timings: bool,
     /// zslg: SST files each node's log store keeps open; -1 for all.
     #[arg(long, allow_hyphen_values = true)]
     log_open_files: Option<i32>,
@@ -160,6 +165,7 @@ struct Args {
 struct Node {
     writer: nvzn::EventWriter<event::Event>,
     reader: nvzn::Reader<event::Event>,
+    log: Arc<dyn zslg::Reader>,
 }
 
 /// What must stay alive for the nodes to run.
@@ -181,6 +187,7 @@ async fn fold_on(
     config.row_cache = ByteSize::from_mib(args.row_cache_mib);
     config.fold_readers = args.fold_readers;
     config.max_open_files = args.open_files;
+    let log = Arc::clone(&reader);
     let mut dispatcher = Dispatcher::new(&config, writer, reader, token)
         .boxed()
         .await
@@ -194,7 +201,11 @@ async fn fold_on(
             println!("fold stopped: {error}");
         }
     });
-    Node { writer, reader }
+    Node {
+        writer,
+        reader,
+        log,
+    }
 }
 
 async fn start_kmpk(args: &Args, root: &Path, rig: &mut Rig) -> Vec<Node> {
@@ -387,6 +398,38 @@ fn cpu_by_thread() -> String {
         .join(", ")
 }
 
+/// Record, for every acknowledged write, when the log's stable watermark has
+/// passed it: the write is in the stable log, whether or not it is folded.
+fn track_logged(node: &Node, logged: Arc<Samples>) -> Waiting {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(zslg::Hlc, Instant)>();
+    let log = Arc::clone(&node.log);
+    tokio::spawn(async move {
+        let mut waiting: BinaryHeap<Reverse<(zslg::Hlc, Instant)>> = BinaryHeap::new();
+        let mut tick = tokio::time::interval(Duration::from_millis(1));
+        loop {
+            tick.tick().await;
+            loop {
+                match rx.try_recv() {
+                    Ok(item) => waiting.push(Reverse(item)),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return,
+                }
+            }
+            let Some(through) = log.stable_watermark() else {
+                continue;
+            };
+            while let Some(Reverse((hlc, since))) = waiting.peek().copied() {
+                if hlc > through {
+                    break;
+                }
+                waiting.pop();
+                logged.record(since.elapsed());
+            }
+        }
+    });
+    tx
+}
+
 type Waiting = tokio::sync::mpsc::UnboundedSender<(zslg::Hlc, Instant)>;
 
 /// Record, for every acknowledged write, when the fold has passed it.
@@ -421,6 +464,7 @@ fn track_folded(node: &Node, folded: Arc<Samples>) -> Waiting {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
     let args = Args::parse();
+    let timings = args.timings.then(timings::install);
     let temp = tempfile::tempdir_in(".").expect("tempdir");
     let mut rig = Rig::default();
     let nodes = match args.log {
@@ -435,6 +479,11 @@ async fn main() {
         .iter()
         .map(|n| track_folded(n, Arc::clone(&folded)))
         .collect();
+    let logged = Arc::new(Samples::default());
+    let loggers: Vec<Waiting> = nodes
+        .iter()
+        .map(|n| track_logged(n, Arc::clone(&logged)))
+        .collect();
     let (count, failed) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let stop = Arc::new(AtomicBool::new(false));
     let memo = "m".repeat(args.memo_bytes);
@@ -446,6 +495,7 @@ async fn main() {
     let pacer = {
         let slow = Arc::clone(&slow);
         let (nodes, trackers, args) = (nodes.clone(), trackers.clone(), args.clone());
+        let loggers = loggers.clone();
         let (acked, count, failed, stop) = (
             Arc::clone(&acked),
             Arc::clone(&count),
@@ -459,6 +509,7 @@ async fn main() {
             while !stop.load(Ordering::Relaxed) {
                 let at = usize::try_from(n % 3).unwrap_or(0);
                 let (node, tracker) = (Arc::clone(&nodes[at]), trackers[at].clone());
+                let logger = loggers[at].clone();
                 let events: Vec<event::Event> = (0..args.events_per_write)
                     .map(|k| {
                         let salt = u64::try_from(k).unwrap_or(0);
@@ -489,6 +540,7 @@ async fn main() {
                             acked.record(took);
                             count.fetch_add(1, Ordering::Relaxed);
                             let _ = tracker.send((id.hlc(), started));
+                            let _ = logger.send((id.hlc(), started));
                         }
                         Err(_) => {
                             failed.fetch_add(1, Ordering::Relaxed);
@@ -506,6 +558,7 @@ async fn main() {
     tokio::time::sleep(Duration::from_secs(args.warmup_secs)).await;
     acked.on.store(true, Ordering::Relaxed);
     folded.on.store(true, Ordering::Relaxed);
+    logged.on.store(true, Ordering::Relaxed);
     let before = count.load(Ordering::Relaxed);
     let started = Instant::now();
     tokio::time::sleep(Duration::from_secs(args.secs)).await;
@@ -538,6 +591,7 @@ async fn main() {
     }
     acked.on.store(false, Ordering::Relaxed);
     folded.on.store(false, Ordering::Relaxed);
+    logged.on.store(false, Ordering::Relaxed);
 
     println!(
         "{:?}: {} writes/s offered, {} event(s) per write, {} accounts, sync delay {} ms",
@@ -550,6 +604,7 @@ async fn main() {
         failed.load(Ordering::Relaxed)
     );
     acked.report("acknowledged");
+    logged.report("in the stable log");
     folded.report("in the stable state");
     let slow = slow.lock().expect("slow");
     if !slow.is_empty() {
@@ -561,6 +616,9 @@ async fn main() {
         }
     }
     println!("  cpu seconds by thread: {}", cpu_by_thread());
+    if let Some(timings) = &timings {
+        timings.print();
+    }
     println!(
         "  the folds took {:.1}s to finish after the load stopped",
         settle.elapsed().as_secs_f64()
