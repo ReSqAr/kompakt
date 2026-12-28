@@ -145,6 +145,10 @@ struct Args {
     /// zslg, with --merged: keep the replica log's payloads in those rows too.
     #[arg(long)]
     indexed: bool,
+    /// Sample every thread's stack by CPU time and write the folded stacks
+    /// here. Needs the `profile` feature.
+    #[arg(long)]
+    profile: Option<std::path::PathBuf>,
     /// Record and print the timings of the path that builds the stable log.
     #[arg(long)]
     timings: bool,
@@ -478,6 +482,18 @@ fn track_folded(node: &Node, folded: Arc<Samples>) -> Waiting {
 async fn main() {
     let args = Args::parse();
     let timings = args.timings.then(timings::install);
+    #[cfg(feature = "profile")]
+    let profiler = args.profile.as_ref().map(|_| {
+        pprof::ProfilerGuardBuilder::default()
+            .frequency(499)
+            .build()
+            .expect("profiler")
+    });
+    #[cfg(not(feature = "profile"))]
+    assert!(
+        args.profile.is_none(),
+        "--profile needs the `profile` feature"
+    );
     let temp = tempfile::tempdir_in(".").expect("tempdir");
     let mut rig = Rig::default();
     let nodes = match args.log {
@@ -581,6 +597,10 @@ async fn main() {
     stop.store(true, Ordering::Relaxed);
     let submitted = pacer.await.expect("pacer");
 
+    #[cfg(feature = "profile")]
+    if let (Some(profiler), Some(path)) = (profiler, &args.profile) {
+        write_profile(&profiler, path);
+    }
     // Let the folds finish, then compare what the nodes hold.
     let settle = Instant::now();
     let mut totals = Vec::new();
@@ -657,4 +677,23 @@ async fn main() {
     }
     // Node and fold threads are still winding down; the figures are out.
     std::process::exit(i32::from(!agree));
+}
+
+/// One line per distinct stack: thread, then frames from the outermost in,
+/// then how many samples.
+#[cfg(feature = "profile")]
+fn write_profile(profiler: &pprof::ProfilerGuard<'_>, path: &std::path::Path) {
+    use std::io::Write as _;
+    let report = profiler.report().build().expect("profile report");
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path).expect("profile file"));
+    for (frames, count) in &report.data {
+        let mut line = frames.thread_name.clone();
+        for frame in frames.frames.iter().rev() {
+            for symbol in frame.iter().rev() {
+                line.push(';');
+                line.push_str(&symbol.name());
+            }
+        }
+        writeln!(out, "{line} {count}").expect("write profile");
+    }
 }

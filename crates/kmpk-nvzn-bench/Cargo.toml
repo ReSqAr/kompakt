@@ -8,6 +8,7 @@ description = "nvzn on kmpk: the log ports nvzn folds from, served by a kmpk nod
 publish = false
 
 [dependencies]
+pprof = { version = "0.15", default-features = false, optional = true }
 zslg-log = { workspace = true }
 zslg-stable-log = { workspace = true }
 metrics = { workspace = true }
@@ -28,6 +29,10 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-util = { workspace = true }
 zslg = { workspace = true }
+
+[features]
+# `--profile <file>`: sample the process's stacks by CPU time.
+profile = ["dep:pprof"]
 
 [lints]
 workspace = true

@@ -1907,6 +1907,7 @@ dependencies = [
  "kmpk-types",
  "metrics 0.25.1",
  "nvzn",
+ "pprof",
  "serde",
  "tempfile",
  "tokio",
