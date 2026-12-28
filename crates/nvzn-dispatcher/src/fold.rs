@@ -23,6 +23,22 @@
 //! exactly the applied prefix and a restart resumes above it. Subscribers are
 //! sent refs only after the commit, so every ref they get is readable.
 //!
+//! With `fold_readers` set, a burst is read ahead before it is folded:
+//!
+//! ```text
+//!   burst of ready entries ─┬─> reader 1: apply its share to a transaction that is thrown away
+//!                           ├─> reader 2: …
+//!                           └─> …                 (the rows they read are now in memory)
+//!                           then the fold, one entry at a time, as above
+//! ```
+//!
+//! The fold reads a row before it writes it, and with a store larger than
+//! memory that read is a wait for the disk. The fold cannot be spread over
+//! threads (projections do not commute), but the waiting can: the readers do
+//! the fold's reads early and in parallel, against the state as of the last
+//! commit. What they compute is discarded, so being wrong about a row an
+//! earlier entry of the same burst changes costs a read, never a result.
+//!
 //! Every exit is a [`FoldStop`] returned to [`run`], which records it in one
 //! place: the metric, the reader-visible [`FoldState`] and the subscribers'
 //! cancel are the same fact, and they are wrong the moment they can disagree.
@@ -38,7 +54,7 @@ use nvzn_types::APP_ID_LEN;
 use nvzn_types::FoldState;
 use nvzn_types::StopReason;
 use nvzn_types::{Error, TenantId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Weak;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -60,7 +76,16 @@ pub(super) struct FoldInputs {
     /// it): [`WriteTransactionImpl::staged_bytes`] against
     /// [`StoreConfig::fold_commit`](crate::StoreConfig::fold_commit).
     pub(super) fold_commit: usize,
+    /// [`StoreConfig::fold_readers`](crate::StoreConfig::fold_readers).
+    pub(super) readers: usize,
+    /// Entries taken off the log and read ahead, not yet folded.
+    pub(super) pending: VecDeque<LogItem>,
 }
+
+/// How many entries are read ahead at once, at most.
+const BURST: usize = 512;
+/// Below this many, starting the readers costs more than they save.
+const WORTH_READING_AHEAD: usize = 32;
 
 /// Why the fold ended, and the error [`run`] returns for it, if any.
 pub(super) struct FoldStop {
@@ -137,19 +162,63 @@ impl FoldInputs {
             info!("dispatcher cancelled; fold loop stopping");
             return Err(FoldStop::clean(StopReason::Cancelled));
         }
-        let Ok(first) = ch.recv() else {
-            return Err(ended(ch.end_reason()));
-        };
-        self.fold_batch(first, ch)
+        if self.pending.is_empty() {
+            let Ok(first) = ch.recv() else {
+                return Err(ended(ch.end_reason()));
+            };
+            self.pending.push_back(first);
+            if self.readers > 0 {
+                while self.pending.len() < BURST
+                    && let Some(item) = ch.try_recv()
+                {
+                    self.pending.push_back(item);
+                }
+                self.read_ahead();
+            }
+        }
+        self.fold_batch(ch)
     }
 
-    /// `first`, then whatever is ready without waiting, in one commit, until
-    /// the commit holds `fold_commit` bytes.
-    fn fold_batch(
-        &mut self,
-        first: LogItem,
-        ch: &mut Channel<LogItem, Infinite>,
-    ) -> Result<(), FoldStop> {
+    /// Have the readers do, early and in parallel, the reads the fold is
+    /// about to do for `pending`.
+    fn read_ahead(&self) {
+        let blobs: Vec<&Bytes> = self
+            .pending
+            .iter()
+            .filter_map(|item| match item {
+                Ok(StableLogEvent::Appended { data, .. }) => Some(&data.blob),
+                _ => None,
+            })
+            .collect();
+        if blobs.len() < WORTH_READING_AHEAD {
+            return;
+        }
+        let Some(store) = self.store.upgrade() else {
+            return;
+        };
+        let (store, handlers) = (&*store, &self.handlers);
+        let share = blobs.len().div_ceil(self.readers).max(1);
+        std::thread::scope(|scope| {
+            for part in blobs.chunks(share) {
+                scope.spawn(move || {
+                    let Ok(txn) = store.write() else {
+                        return;
+                    };
+                    let mut txn = txn.speculative();
+                    for blob in part {
+                        // An entry that cannot be applied is the fold's to
+                        // report, when it gets there.
+                        let _ = read_for(handlers, &mut txn, blob);
+                    }
+                });
+            }
+        });
+    }
+
+    /// What is pending, then whatever is ready without waiting, in one
+    /// commit, until the commit holds `fold_commit` bytes. With readers,
+    /// only what is pending: nothing is folded that was not read ahead.
+    fn fold_batch(&mut self, ch: &mut Channel<LogItem, Infinite>) -> Result<(), FoldStop> {
         let Some(store) = self.store.upgrade() else {
             info!("dispatcher store dropped; fold loop stopping");
             return Err(FoldStop::clean(StopReason::StoreDropped));
@@ -164,7 +233,7 @@ impl FoldInputs {
             .watermark()
             .map_err(FoldStop::on(StopReason::StoreError))?;
 
-        let mut next = Some(first);
+        let mut next = self.pending.pop_front();
         while let Some(item) = next.take() {
             entries = entries.saturating_add(1);
             match item.map_err(FoldStop::on(StopReason::Upstream))? {
@@ -177,7 +246,10 @@ impl FoldInputs {
                 }
             }
             if txn.staged_bytes() < self.fold_commit {
-                next = ch.try_recv();
+                next = self.pending.pop_front();
+                if next.is_none() && self.readers == 0 {
+                    next = ch.try_recv();
+                }
             }
         }
 
@@ -254,6 +326,22 @@ fn ended(reason: AbortReason) -> FoldStop {
             info!(reason = %other, "stable log subscription aborted; fold loop stopping");
             FoldStop::failed(StopReason::SubscriptionAborted, Error::SubscriptionAborted)
         }
+    }
+}
+
+/// [`apply`] for a transaction that is thrown away: no entry is counted.
+fn read_for(
+    handlers: &BTreeMap<TenantId, InnerHandler>,
+    txn: &mut WriteTransactionImpl,
+    payload: &Bytes,
+) -> Result<(), Error> {
+    let Some((tenant_id, payload)) = payload.split_first_chunk() else {
+        return Ok(());
+    };
+    let tenant_id = TenantId::from_slice(*tenant_id);
+    match handlers.get(&tenant_id) {
+        Some(handler) => handler(tenant_id, txn, payload),
+        None => Ok(()),
     }
 }
 

@@ -36,6 +36,9 @@ pub struct WriteTransactionImpl<'a> {
     pub overlay_index: OverlayIndex,
     /// [`Self::staged_bytes`].
     staged: usize,
+    /// A transaction that will not be committed, and may read a state older
+    /// than the last commit: what it reads is not worth remembering.
+    speculative: bool,
 }
 
 impl<'a> WriteTransactionImpl<'a> {
@@ -46,7 +49,16 @@ impl<'a> WriteTransactionImpl<'a> {
             overlay_store: Default::default(),
             overlay_index: Default::default(),
             staged: 0,
+            speculative: false,
         }
+    }
+
+    /// For a transaction that is run for the reads it causes and then
+    /// dropped.
+    #[must_use]
+    pub fn speculative(mut self) -> Self {
+        self.speculative = true;
+        self
     }
 
     /// What the transaction holds in memory until it commits, estimated: every
@@ -98,7 +110,17 @@ impl<'a> ReadTransaction for WriteTransactionImpl<'a> {
         match self.overlay_store.get(&(tenant_id, ptid, pid)) {
             Some(Some(b)) => Ok(Some(b.clone())),
             Some(None) => Ok(None),
-            None => self.read_txn.get_raw(tenant_id, ptid, pid),
+            None => {
+                let key = (tenant_id, ptid, pid);
+                if let Some(known) = self.store.recall(&key) {
+                    return Ok(known);
+                }
+                let read = self.read_txn.get_raw(tenant_id, ptid, pid)?;
+                if !self.speculative {
+                    self.store.remember(key, read.as_ref());
+                }
+                Ok(read)
+            }
         }
     }
 

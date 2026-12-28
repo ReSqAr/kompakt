@@ -1,13 +1,16 @@
 //! The RocksDB `Store`.
 
 pub mod metrics;
+mod rows;
 
 #[cfg(test)]
 mod store_tests;
 
 use bytes::Bytes;
 use nvzn_projection::{ArcReadTransaction, ReadTransaction, Rows, Watermark};
-use nvzn_store::{CommitBatch, ConfigHash, IndexAction, Store, StoreConfig, WriteTransactionImpl};
+use nvzn_store::{
+    CommitBatch, ConfigHash, IndexAction, RowKey, Store, StoreConfig, WriteTransactionImpl,
+};
 use nvzn_types::{
     APP_ID_LEN, Error, INDEX_ID_LEN, IndexId, PROJECTION_ID_LEN, PROJECTION_TYPE_ID_LEN,
     ProjectionId, ProjectionTypeId, TenantId,
@@ -17,8 +20,8 @@ use rust_rocksdb::{
     DBCompressionType, DBRecoveryMode, Direction, IteratorMode, Options, ReadOptions,
     SliceTransform, Snapshot, WriteBatch, WriteBufferManager,
 };
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 const CONFIG_HASH_CF: &str = "config_hash";
 const WATERMARK_CF: &str = "watermark";
@@ -31,6 +34,8 @@ const COLUMN_FAMILIES: [&str; 4] = [CONFIG_HASH_CF, WATERMARK_CF, STORE_CF, INDE
 pub struct RocksDBStore {
     db: Arc<DB>,
     dirty: Arc<AtomicBool>,
+    /// Rows lately read or written by the fold; `None` with no budget for it.
+    rows: Option<Arc<Mutex<rows::Rows>>>,
 }
 
 impl RocksDBStore {
@@ -55,7 +60,10 @@ impl RocksDBStore {
         });
 
         let db = DB::open_cf_descriptors(&db_opts, &config.path, descriptors)?;
-        Ok(Self::from_db(Arc::new(db)))
+        let mut store = Self::from_db(Arc::new(db));
+        let budget = config.row_cache.as_usize().unwrap_or(usize::MAX);
+        store.rows = (budget > 0).then(|| Arc::new(Mutex::new(rows::Rows::new(budget))));
+        Ok(store)
     }
 
     #[must_use]
@@ -63,6 +71,7 @@ impl RocksDBStore {
         Self {
             db,
             dirty: Arc::new(AtomicBool::new(false)),
+            rows: None,
         }
     }
 
@@ -431,14 +440,18 @@ impl Store for RocksDBStore {
 
         batch.put_cf(watermark_cf, [], postcard::to_stdvec(&watermark)?);
 
+        let mut written = Vec::new();
         for ((tenant_id, ptid, pid), v) in overlay_store.into_iter() {
-            match v {
+            match &v {
                 Some(v) => {
-                    batch.put_cf(store_cf, encode_store_key(tenant_id, ptid, pid), &v);
+                    batch.put_cf(store_cf, encode_store_key(tenant_id, ptid, pid), v);
                 }
                 None => {
                     batch.delete_cf(store_cf, encode_store_key(tenant_id, ptid, pid));
                 }
+            }
+            if self.rows.is_some() {
+                written.push((encode_store_key(tenant_id, ptid, pid), v));
             }
         }
 
@@ -452,9 +465,43 @@ impl Store for RocksDBStore {
             }
         }
 
-        self.write_armed(&batch)?;
+        // The rows go to the engine and to the rows at hand under one lock, so
+        // that `recall` never answers with a value the engine is ahead of.
+        let mut rows = self
+            .rows
+            .as_ref()
+            .map(|rows| rows.lock().unwrap_or_else(PoisonError::into_inner));
+        if let Err(error) = self.write_armed(&batch) {
+            // Whether the batch landed is unknown: nothing at hand is safe.
+            if let Some(rows) = rows.as_mut() {
+                rows.clear();
+            }
+            return Err(error);
+        }
+        if let Some(rows) = rows.as_mut() {
+            for (key, value) in written {
+                rows.put(key, value);
+            }
+        }
 
         Ok(())
+    }
+
+    fn recall(&self, key: &RowKey) -> Option<Option<Bytes>> {
+        let rows = self.rows.as_ref()?;
+        let (tenant_id, ptid, pid) = *key;
+        rows.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&encode_store_key(tenant_id, ptid, pid))
+    }
+
+    fn remember(&self, key: RowKey, value: Option<&Bytes>) {
+        if let Some(rows) = &self.rows {
+            let (tenant_id, ptid, pid) = key;
+            rows.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .put(encode_store_key(tenant_id, ptid, pid), value.cloned());
+        }
     }
 
     fn flush(&self) -> Result<(), Error> {
@@ -476,6 +523,9 @@ impl Store for RocksDBStore {
         self.clear_into(&mut batch, self.watermark_cf()?);
         self.clear_into(&mut batch, self.store_cf()?);
         self.clear_into(&mut batch, self.index_cf()?);
+        if let Some(rows) = &self.rows {
+            rows.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        }
         self.write_armed(&batch)?;
         Ok(())
     }

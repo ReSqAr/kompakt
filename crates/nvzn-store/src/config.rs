@@ -36,6 +36,15 @@ pub struct StoreConfig {
     /// state, so compression is a footprint/CPU trade rather than a
     /// durability one. The single-row families are never compressed.
     pub compression: bool,
+    /// Memory for rows the fold has lately read or written, kept outside the
+    /// engine so that the read before the next write of the same row costs
+    /// no lookup. On top of `memory`. Zero, the default, keeps none.
+    pub row_cache: ByteSize,
+    /// Threads that read ahead of the fold: they run a burst's entries
+    /// against the committed state and throw the result away, so that the
+    /// blocks the fold is about to read are in memory when it gets there.
+    /// Zero, the default, reads nothing ahead.
+    pub fold_readers: usize,
 
     pub write_buffer: Option<ByteSize>,
     pub target_file_size: Option<ByteSize>,
@@ -54,6 +63,8 @@ impl StoreConfig {
             flush_interval: DEFAULT_FLUSH_INTERVAL,
             fold_commit: DEFAULT_FOLD_COMMIT,
             compression: true,
+            row_cache: ByteSize::from_mib(0),
+            fold_readers: 0,
             write_buffer: None,
             target_file_size: None,
             max_total_wal: None,

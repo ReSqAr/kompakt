@@ -200,6 +200,7 @@ impl Dispatcher {
             fold_state,
             subscribers,
             fold_commit,
+            fold_readers,
             ..
         } = self;
         FoldInputs {
@@ -209,6 +210,8 @@ impl Dispatcher {
             fold_state,
             subscribers,
             fold_commit,
+            readers: fold_readers,
+            pending: std::collections::VecDeque::new(),
         }
     }
 }

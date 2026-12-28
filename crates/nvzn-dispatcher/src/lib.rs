@@ -93,6 +93,8 @@ pub struct Dispatcher {
     flush_interval: Duration,
     /// [`StoreConfig::fold_commit`], in bytes.
     fold_commit: usize,
+    /// [`StoreConfig::fold_readers`].
+    fold_readers: usize,
     fold_state: FoldState,
     /// Cloned into every reader; dropped when the fold starts.
     subscriptions: Subscriptions,
@@ -114,6 +116,7 @@ impl Dispatcher {
         let mut dispatcher =
             Self::from_db(store, writer, reader, config.flush_interval, shutdown).await?;
         dispatcher.fold_commit = config.fold_commit_bytes();
+        dispatcher.fold_readers = config.fold_readers;
         Ok(dispatcher)
     }
 
@@ -187,6 +190,7 @@ impl Dispatcher {
                 .as_u64()
                 .try_into()
                 .unwrap_or(usize::MAX),
+            fold_readers: 0,
             fold_state: FoldState::new(shutdown.child_token()),
             subscriptions,
             subscribers,

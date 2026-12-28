@@ -55,6 +55,9 @@ impl<T: WriteTransaction + ?Sized> WriteTransactionExt for T {}
 
 pub type ConfigHash = [u8; 32];
 
+/// What a row is stored under.
+pub type RowKey = (TenantId, ProjectionTypeId, ProjectionId);
+
 pub trait Store: Send + Sync + 'static {
     fn config_hash(&self) -> Result<Option<ConfigHash>, Error>;
     fn set_config_hash(&self, hash: &ConfigHash) -> Result<(), Error>;
@@ -62,6 +65,17 @@ pub trait Store: Send + Sync + 'static {
     fn write(&self) -> Result<WriteTransactionImpl<'_>, Error>;
     fn commit_batch(&self, batch: CommitBatch, watermark: Watermark) -> Result<(), Error>;
     fn flush(&self) -> Result<(), Error>;
+
+    /// The committed value of a row, if the store has it at hand: `Some(None)`
+    /// for a row known to be absent, `None` for one it would have to look up.
+    fn recall(&self, _key: &RowKey) -> Option<Option<Bytes>> {
+        None
+    }
+
+    /// Keep the committed value of a row at hand. Only for a value read from
+    /// the state as of the last commit: a store with one writer, which the
+    /// fold is, reads nothing else through its write transaction.
+    fn remember(&self, _key: RowKey, _value: Option<&Bytes>) {}
     fn reset(&self) -> Result<(), Error>;
 }
 

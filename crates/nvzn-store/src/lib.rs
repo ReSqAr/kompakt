@@ -11,4 +11,4 @@ mod store;
 
 pub use config::{DEFAULT_FOLD_COMMIT, StoreConfig};
 pub use overlay::{CommitBatch, IndexAction, WriteTransactionImpl};
-pub use store::{ArcStore, ConfigHash, Store, WriteTransaction, WriteTransactionExt};
+pub use store::{ArcStore, ConfigHash, RowKey, Store, WriteTransaction, WriteTransactionExt};
