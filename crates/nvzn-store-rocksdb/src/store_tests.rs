@@ -475,3 +475,59 @@ fn rocksdb(dir: &std::path::Path) -> ArcStore {
     config.flush_interval = std::time::Duration::from_secs(60);
     Arc::new(crate::RocksDBStore::new(&config).expect("open rocksdb"))
 }
+
+/// Rows kept at hand change what a read costs, never what it returns: the
+/// same writes against a store with them and a store without read the same,
+/// through commits, deletes, a transaction that is dropped, a speculative
+/// one, and a reset.
+#[test]
+fn rows_at_hand_never_change_what_a_transaction_reads() {
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let plain = crate::RocksDBStore::new(&StoreConfig::new(dirs.0.path())).unwrap();
+    let mut config = StoreConfig::new(dirs.1.path());
+    // Small enough that rows are dropped from hand all the time.
+    config.row_cache = zslg::ByteSize::from_kib(4);
+    let cached = crate::RocksDBStore::new(&config).unwrap();
+    let stores: [&dyn Store; 2] = [&plain, &cached];
+
+    let pid = |n: u64| ProjectionId::from_u128(u128::from(n));
+    let mut x = 0x2545_F491_4F6C_DD1D_u64;
+    let mut draw = |below: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % below
+    };
+    for round in 0..300u64 {
+        let ops: Vec<(u64, u64, u64)> = (0..20).map(|_| (draw(4), draw(40), draw(1000))).collect();
+        let fate = draw(10);
+        let mut seen: Vec<Vec<Option<Bytes>>> = Vec::new();
+        for store in stores {
+            let mut txn = store.write().unwrap();
+            if fate == 1 {
+                txn = txn.speculative();
+            }
+            let mut reads = Vec::new();
+            for &(op, key, value) in &ops {
+                match op {
+                    0 => txn.set_raw(tenant_id(), PTID, pid(key), None).unwrap(),
+                    1 => {
+                        let row = Bytes::from(vec![u8::try_from(value % 251).unwrap(); 100]);
+                        txn.set_raw(tenant_id(), PTID, pid(key), Some(row)).unwrap();
+                    }
+                    _ => reads.push(txn.get_raw(tenant_id(), PTID, pid(key)).unwrap()),
+                }
+            }
+            seen.push(reads);
+            match fate {
+                // Dropped, or speculative: nothing it staged may be read later.
+                0 | 1 => drop(txn),
+                _ => txn.commit(Watermark::default()).unwrap(),
+            }
+            if round % 97 == 96 {
+                store.reset().unwrap();
+            }
+        }
+        assert_eq!(seen[0], seen[1], "round {round}");
+    }
+}

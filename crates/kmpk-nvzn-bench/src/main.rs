@@ -132,6 +132,15 @@ struct Args {
     /// Memory for each node's projection store, MiB.
     #[arg(long, default_value_t = 32)]
     rows_memory_mib: u64,
+    /// Memory for rows each fold keeps at hand, MiB.
+    #[arg(long, default_value_t = 0)]
+    row_cache_mib: u64,
+    /// Threads reading ahead of each fold.
+    #[arg(long, default_value_t = 0)]
+    fold_readers: usize,
+    /// SST files each projection store keeps open; -1 for all.
+    #[arg(long, allow_hyphen_values = true)]
+    open_files: Option<i32>,
 }
 
 struct Node {
@@ -155,6 +164,9 @@ async fn fold_on(
 ) -> Node {
     let mut config = StoreConfig::new(dir.join("rows"));
     config.memory = ByteSize::from_mib(args.rows_memory_mib);
+    config.row_cache = ByteSize::from_mib(args.row_cache_mib);
+    config.fold_readers = args.fold_readers;
+    config.max_open_files = args.open_files;
     let mut dispatcher = Dispatcher::new(&config, writer, reader, token)
         .boxed()
         .await
