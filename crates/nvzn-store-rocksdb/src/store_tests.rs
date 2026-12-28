@@ -538,9 +538,10 @@ fn rows_at_hand_never_change_what_a_transaction_reads() {
 #[test]
 fn probing_and_prefetching_never_change_what_a_transaction_reads() {
     let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let plain = crate::RocksDBStore::new(&StoreConfig::new(dirs.0.path())).unwrap();
-    let mut config = StoreConfig::new(dirs.1.path());
-    config.row_cache = zslg::ByteSize::from_kib(4);
+    let mut off = StoreConfig::new(dirs.0.path());
+    off.fold_prefetch = false;
+    let plain = crate::RocksDBStore::new(&off).unwrap();
+    let config = StoreConfig::new(dirs.1.path());
     let fetching = crate::RocksDBStore::new(&config).unwrap();
 
     let pid = |n: u64| ProjectionId::from_u128(u128::from(n));

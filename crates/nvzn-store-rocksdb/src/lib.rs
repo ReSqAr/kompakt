@@ -36,6 +36,8 @@ pub struct RocksDBStore {
     dirty: Arc<AtomicBool>,
     /// Rows lately read or written by the fold; `None` with no budget for it.
     rows: Option<Arc<Mutex<rows::Rows>>>,
+    /// The rows fetched ahead of the fold, if it fetches ahead.
+    fetched: Option<Arc<Mutex<rows::Fetched>>>,
 }
 
 impl RocksDBStore {
@@ -63,6 +65,7 @@ impl RocksDBStore {
         let mut store = Self::from_db(Arc::new(db));
         let budget = config.row_cache.as_usize().unwrap_or(usize::MAX);
         store.rows = (budget > 0).then(|| Arc::new(Mutex::new(rows::Rows::new(budget))));
+        store.fetched = config.fold_prefetch.then(Arc::default);
         Ok(store)
     }
 
@@ -72,6 +75,7 @@ impl RocksDBStore {
             db,
             dirty: Arc::new(AtomicBool::new(false)),
             rows: None,
+            fetched: None,
         }
     }
 
@@ -450,7 +454,7 @@ impl Store for RocksDBStore {
                     batch.delete_cf(store_cf, encode_store_key(tenant_id, ptid, pid));
                 }
             }
-            if self.rows.is_some() {
+            if self.rows.is_some() || self.fetched.is_some() {
                 written.push((encode_store_key(tenant_id, ptid, pid), v));
             }
         }
@@ -471,15 +475,25 @@ impl Store for RocksDBStore {
             .rows
             .as_ref()
             .map(|rows| rows.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut fetched = self
+            .fetched
+            .as_ref()
+            .map(|fetched| fetched.lock().unwrap_or_else(PoisonError::into_inner));
         if let Err(error) = self.write_armed(&batch) {
             // Whether the batch landed is unknown: nothing at hand is safe.
             if let Some(rows) = rows.as_mut() {
                 rows.clear();
             }
+            if let Some(fetched) = fetched.as_mut() {
+                fetched.clear();
+            }
             return Err(error);
         }
-        if let Some(rows) = rows.as_mut() {
-            for (key, value) in written {
+        for (key, value) in written {
+            if let Some(fetched) = fetched.as_mut() {
+                fetched.replace(&key, &value);
+            }
+            if let Some(rows) = rows.as_mut() {
                 rows.put(key, value);
             }
         }
@@ -488,11 +502,21 @@ impl Store for RocksDBStore {
     }
 
     fn recall(&self, key: &RowKey) -> Option<Option<Bytes>> {
-        let rows = self.rows.as_ref()?;
         let (tenant_id, ptid, pid) = *key;
-        rows.lock()
+        let key = encode_store_key(tenant_id, ptid, pid);
+        if let Some(fetched) = &self.fetched
+            && let Some(value) = fetched
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+        {
+            return Some(value);
+        }
+        self.rows
+            .as_ref()?
+            .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&encode_store_key(tenant_id, ptid, pid))
+            .get(&key)
     }
 
     fn remember(&self, key: RowKey, value: Option<&Bytes>) {
@@ -505,7 +529,7 @@ impl Store for RocksDBStore {
     }
 
     fn prefetch(&self, keys: &[RowKey]) -> Result<(), Error> {
-        let Some(rows) = &self.rows else {
+        let Some(fetched) = &self.fetched else {
             return Ok(());
         };
         let mut wanted: Vec<rows::Key> = keys
@@ -516,12 +540,14 @@ impl Store for RocksDBStore {
         wanted.dedup();
         let found = self
             .db
-            .batched_multi_get_cf(self.store_cf()?, &wanted, true);
-        let mut rows = rows.lock().unwrap_or_else(PoisonError::into_inner);
-        for (key, value) in wanted.into_iter().zip(found) {
-            let value = value?.map(|v| Bytes::copy_from_slice(&v));
-            rows.put(key, value);
-        }
+            .batched_multi_get_cf(self.store_cf()?, &wanted, true)
+            .into_iter()
+            .map(|value| Ok(value?.map(|v| Bytes::copy_from_slice(&v))))
+            .collect::<Result<Vec<_>, Error>>()?;
+        fetched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .fetch(wanted.into_iter().zip(found));
         Ok(())
     }
 
@@ -544,6 +570,12 @@ impl Store for RocksDBStore {
         self.clear_into(&mut batch, self.watermark_cf()?);
         self.clear_into(&mut batch, self.store_cf()?);
         self.clear_into(&mut batch, self.index_cf()?);
+        if let Some(fetched) = &self.fetched {
+            fetched
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
         if let Some(rows) = &self.rows {
             rows.lock().unwrap_or_else(PoisonError::into_inner).clear();
         }

@@ -77,6 +77,48 @@ impl Rows {
     }
 }
 
+/// The rows fetched ahead for the entries the fold is about to apply: those of
+/// the latest fetch and of the one before it. Its size follows what the fold
+/// reads, not a budget, and it assumes nothing about which rows come next.
+#[derive(Default)]
+pub(crate) struct Fetched {
+    latest: HashMap<Key, Option<Bytes>>,
+    before: HashMap<Key, Option<Bytes>>,
+}
+
+impl Fetched {
+    /// A row of the fetch before is kept for the next one when it is asked
+    /// for, so a row found here is never dropped by the fetch that follows.
+    pub(crate) fn get(&mut self, key: &Key) -> Option<Option<Bytes>> {
+        if let Some(value) = self.latest.get(key) {
+            return Some(value.clone());
+        }
+        let value = self.before.remove(key)?;
+        self.latest.insert(*key, value.clone());
+        Some(value)
+    }
+
+    /// Take in a new fetch; what the fetch before last brought is dropped.
+    pub(crate) fn fetch(&mut self, rows: impl IntoIterator<Item = (Key, Option<Bytes>)>) {
+        self.before = std::mem::take(&mut self.latest);
+        self.latest.extend(rows);
+    }
+
+    /// The committed value of a row changed: keep it true if it is here.
+    pub(crate) fn replace(&mut self, key: &Key, value: &Option<Bytes>) {
+        for rows in [&mut self.latest, &mut self.before] {
+            if let Some(held) = rows.get_mut(key) {
+                *held = value.clone();
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.latest.clear();
+        self.before.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +156,30 @@ mod tests {
         assert_eq!(rows.get(&key(1)), Some(None));
         rows.clear();
         assert_eq!(rows.get(&key(1)), None);
+    }
+
+    #[test]
+    fn a_fetched_row_lasts_two_fetches_or_as_long_as_it_is_asked_for() {
+        let mut fetched = Fetched::default();
+        fetched.fetch([(key(1), row(10)), (key(2), row(10))]);
+        fetched.fetch([(key(3), row(10))]);
+        assert_eq!(fetched.get(&key(1)), Some(row(10))); // asked for: kept
+        fetched.fetch([]);
+        assert_eq!(fetched.get(&key(1)), Some(row(10)));
+        assert_eq!(fetched.get(&key(2)), None);
+        assert_eq!(fetched.get(&key(3)), Some(row(10)));
+    }
+
+    #[test]
+    fn a_commit_changes_a_fetched_row_and_adds_none() {
+        let mut fetched = Fetched::default();
+        fetched.fetch([(key(1), row(10))]);
+        fetched.fetch([(key(2), row(10))]);
+        fetched.replace(&key(1), &None);
+        fetched.replace(&key(2), &row(20));
+        fetched.replace(&key(3), &row(30));
+        assert_eq!(fetched.get(&key(1)), Some(None));
+        assert_eq!(fetched.get(&key(2)), Some(row(20)));
+        assert_eq!(fetched.get(&key(3)), None);
     }
 }

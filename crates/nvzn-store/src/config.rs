@@ -46,9 +46,8 @@ pub struct StoreConfig {
     /// Zero, the default, reads nothing ahead.
     pub fold_readers: usize,
     /// Before folding a burst of entries, find out which rows they read and
-    /// fetch those not at hand in one batched read. Needs `row_cache`, which
-    /// is where the rows are put; without it nothing is fetched. On by
-    /// default.
+    /// fetch those in one batched read. The store holds them for that burst
+    /// and the next, whatever `row_cache` is. On by default.
     pub fold_prefetch: bool,
 
     pub write_buffer: Option<ByteSize>,
