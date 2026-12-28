@@ -93,6 +93,14 @@ struct Host {
     saved: (usize, Cursor),
 }
 
+/// When a write was submitted, acknowledged and stable, in virtual ms.
+#[derive(Debug, Clone, Default)]
+pub struct Timing {
+    pub submitted: u64,
+    pub acked: Option<u64>,
+    pub stable: BTreeMap<NodeId, u64>,
+}
+
 /// What became of a write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -115,6 +123,8 @@ pub struct World {
     /// The stable order as the first node to reach each index saw it.
     canon: Vec<StableEntry>,
     writes: BTreeMap<u64, (NodeId, Outcome)>,
+    /// Per write: when it was submitted, acknowledged, and stable on each node.
+    timings: BTreeMap<u64, Timing>,
     next_req: u64,
     pub tick_ms: u64,
     /// Print every input and its effects: for reading a failing seed.
@@ -139,6 +149,7 @@ impl World {
             tune,
             canon: Vec::new(),
             writes: BTreeMap::new(),
+            timings: BTreeMap::new(),
             next_req: 0,
             tick_ms: 1,
             trace: false,
@@ -239,6 +250,7 @@ impl World {
             return req;
         }
         self.writes.insert(req, (id, Outcome::Pending));
+        self.timings.entry(req).or_default().submitted = self.now;
         let payload = Bytes::copy_from_slice(&req.to_le_bytes());
         self.input(id, Input::Write { req, payload });
         req
@@ -328,6 +340,7 @@ impl World {
                     let entry = self.writes.entry(req).or_insert((id, Outcome::Pending));
                     assert_eq!(entry.1, Outcome::Pending, "write {req} was answered twice");
                     entry.1 = Outcome::Done(at);
+                    self.timings.entry(req).or_default().acked = Some(self.now);
                 }
                 Effect::WriteFailed { req } => {
                     if let Some(entry) = self.writes.get_mut(&req) {
@@ -339,6 +352,10 @@ impl World {
                     let Some(host) = self.hosts.get_mut(&id) else {
                         continue;
                     };
+                    if let Ok(raw) = <[u8; 8]>::try_from(entry.payload.as_ref()) {
+                        let timing = self.timings.entry(u64::from_le_bytes(raw)).or_default();
+                        timing.stable.entry(id).or_insert(self.now);
+                    }
                     let item = (stream, seq, entry.payload);
                     let at = host.stable.len();
                     match self.canon.get(at) {
@@ -444,6 +461,11 @@ impl World {
     pub fn forget_pending_at(&mut self, id: NodeId) {
         self.writes
             .retain(|_, (node, outcome)| !(*node == id && *outcome == Outcome::Pending));
+    }
+
+    #[must_use]
+    pub fn timings(&self) -> &BTreeMap<u64, Timing> {
+        &self.timings
     }
 
     #[must_use]
