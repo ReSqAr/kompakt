@@ -159,8 +159,11 @@ impl RpcRequest {
 /// [`zslg_log::WriteOutcome`], mapped 1:1.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WriteOutcome {
-    /// Accepted by this replica, with its Raft state at accept time.
-    Accepted { raft_state: RaftState },
+    /// Accepted by this replica, with its Raft state at accept time — or
+    /// `None` when that is the state this stream last carried, in either
+    /// outcome. The state changes a few times a second and writes come by
+    /// the thousand, so nearly every ack is `None`.
+    Accepted { raft_state: Option<RaftState> },
     /// Rejected, with the state the writer needs for generation tracking
     /// (CLAUDE.md §9).
     Rejected {

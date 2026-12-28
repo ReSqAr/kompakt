@@ -24,7 +24,7 @@ pub async fn replica_write<R: Replica + ?Sized>(
         .await
         .map_err(|e| Error::Net(NetError::Rpc(format!("write stream join: {e}"))))?;
     match first {
-        Ok(Ok(WriteOutcome::Accepted { raft_state, .. })) => Ok(raft_state),
+        Ok(Ok(WriteOutcome::Accepted { raft_state, .. })) => Ok((*raft_state).clone()),
         Ok(Ok(WriteOutcome::Rejected { error, .. } | WriteOutcome::Failed { error, .. }))
         | Ok(Err(error)) => Err(error),
         Err(_) => Err(Error::Net(NetError::Rpc(
