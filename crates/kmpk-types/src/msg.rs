@@ -49,12 +49,13 @@ pub enum Msg {
         ballot: Ballot,
     },
     /// The answer: the sender takes no more entries in the old view. `lens`
-    /// are its durable stream lengths there, fixed from now on.
+    /// are its durable stream lengths there, fixed from now on, each with
+    /// the stamp of the stream's last entry.
     Promise {
         view: ViewNo,
         ballot: Ballot,
         accepted: Option<(Ballot, View)>,
-        lens: BTreeMap<NodeId, u64>,
+        lens: BTreeMap<NodeId, (u64, Hlc)>,
     },
     Accept {
         ballot: Ballot,

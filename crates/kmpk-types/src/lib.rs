@@ -9,6 +9,8 @@
 //!     stream (7,3): e1 …
 //!
 //!   total order = by view, then by HLC, then by origin   ([`Position`])
+//!               = by HLC, then by origin: a view starts above the stamps
+//!                 of the one before ([`View::floor`])
 //! ```
 //!
 //! A view lasts until a node fails, restarts, joins or leaves. Changing it
@@ -83,6 +85,10 @@ pub struct View {
     /// The length each stream of the previous view was sealed at. Entries
     /// above a seal were never acknowledged and are dropped.
     pub seals: BTreeMap<NodeId, u64>,
+    /// No entry of the previous views is stamped above this, and every entry
+    /// of this view is: stamps increase along the whole stable order, not
+    /// only inside a view.
+    pub floor: Hlc,
 }
 
 impl View {
@@ -95,6 +101,7 @@ impl View {
             origins: members.clone(),
             members,
             seals: BTreeMap::new(),
+            floor: Hlc::ZERO,
         }
     }
 

@@ -91,6 +91,8 @@ struct Host {
     stable: Vec<StableEntry>,
     /// The consumer's state as of its last save: what survives a crash.
     saved: (usize, Cursor),
+    /// The stamp of the last stable entry handed out since the node started.
+    last_stamp: Option<(kmpk_types::Hlc, NodeId)>,
 }
 
 /// When a write was submitted, acknowledged and stable, in virtual ms.
@@ -170,6 +172,7 @@ impl World {
             sync_pending: false,
             stable: Vec::new(),
             saved: (0, Cursor::start()),
+            last_stamp: None,
         };
         self.hosts.insert(id, host);
         self.boot(id, founding);
@@ -195,6 +198,7 @@ impl World {
         host.sync_pending = false;
         let (len, cursor) = host.saved.clone();
         host.stable.truncate(len);
+        host.last_stamp = None;
         let mut out = Vec::new();
         let node = Node::start(
             cfg,
@@ -356,6 +360,12 @@ impl World {
                         let timing = self.timings.entry(u64::from_le_bytes(raw)).or_default();
                         timing.stable.entry(id).or_insert(self.now);
                     }
+                    let stamp = (entry.hlc, stream.origin);
+                    assert!(
+                        host.last_stamp < Some(stamp),
+                        "node {id:?}: stable stamps go backwards at {stamp:?}"
+                    );
+                    host.last_stamp = Some(stamp);
                     let item = (stream, seq, entry.payload);
                     let at = host.stable.len();
                     match self.canon.get(at) {

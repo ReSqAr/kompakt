@@ -35,10 +35,10 @@
 use crate::replicate::Origin;
 use crate::stream::Stream;
 use crate::{Deferred, Effect, Node, StoreOp};
-use kmpk_types::{Ballot, Msg, NodeId, Position, StreamId, View, ViewNo};
+use kmpk_types::{Ballot, Hlc, Msg, NodeId, Position, StreamId, View, ViewNo};
 use std::collections::{BTreeMap, BTreeSet};
 
-type Promise = (Option<(Ballot, View)>, BTreeMap<NodeId, u64>);
+type Promise = (Option<(Ballot, View)>, BTreeMap<NodeId, (u64, Hlc)>);
 
 #[derive(Debug)]
 struct Proposer {
@@ -262,7 +262,7 @@ impl Node {
         // The lengths as they are now: nothing is appended to this view's
         // streams once the promise is made, and the promise leaves only
         // after everything appended before it is on disk.
-        let lens: BTreeMap<NodeId, u64> = current
+        let lens: BTreeMap<NodeId, (u64, Hlc)> = current
             .origins
             .iter()
             .map(|&origin| {
@@ -270,7 +270,8 @@ impl Node {
                     view: self.cur,
                     origin,
                 };
-                (origin, self.streams.get(&id).map_or(0, |s| s.len))
+                let held = self.streams.get(&id);
+                (origin, held.map_or((0, Hlc::ZERO), |s| (s.len, s.last_hlc)))
             })
             .collect();
         if !self.promise(ballot) {
@@ -292,7 +293,7 @@ impl Node {
         view: ViewNo,
         ballot: Ballot,
         accepted: Option<(Ballot, View)>,
-        lens: BTreeMap<NodeId, u64>,
+        lens: BTreeMap<NodeId, (u64, Hlc)>,
     ) {
         if view != self.cur.next() {
             return;
@@ -335,7 +336,9 @@ impl Node {
                 .copied()
                 .filter(|n| members.contains(n))
                 .collect();
-            let seals = view
+            // Seal each stream at the longest copy reported; the view starts
+            // above the stamp of every entry that leaves below a seal.
+            let longest: BTreeMap<NodeId, (u64, Hlc)> = view
                 .origins
                 .iter()
                 .map(|&origin| {
@@ -344,15 +347,23 @@ impl Node {
                         .values()
                         .filter_map(|(_, lens)| lens.get(&origin).copied())
                         .max()
-                        .unwrap_or(0);
+                        .unwrap_or((0, Hlc::ZERO));
                     (origin, longest)
                 })
                 .collect();
+            let seals = longest.iter().map(|(&o, &(len, _))| (o, len)).collect();
+            let floor = longest
+                .values()
+                .map(|&(_, hlc)| hlc)
+                .max()
+                .unwrap_or(Hlc::ZERO)
+                .max(view.floor);
             View {
                 no: view.no.next(),
                 members,
                 origins,
                 seals,
+                floor,
             }
         });
         let ballot = proposer.ballot;
@@ -518,6 +529,7 @@ impl Node {
         }
 
         self.cur = view.no;
+        self.clock.observe(view.floor);
         self.voting.reset(self.now, &view.members);
         self.catchup.clear();
         let member = view.members.contains(&me);
