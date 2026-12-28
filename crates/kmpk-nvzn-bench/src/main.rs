@@ -126,6 +126,16 @@ struct Args {
     /// zslg: how often the leader cuts the stable log, if not its default.
     #[arg(long)]
     snapshot_interval_ms: Option<u64>,
+    /// zslg: how far behind its clock the leader cuts, if not the default.
+    #[arg(long)]
+    cutoff_ms: Option<u64>,
+    /// zslg: how often the leader asks the replicas whether they have drained
+    /// a cutoff, if not the default.
+    #[arg(long)]
+    quorum_poll_ms: Option<u64>,
+    /// zslg: SST files each node's log store keeps open; -1 for all.
+    #[arg(long, allow_hyphen_values = true)]
+    log_open_files: Option<i32>,
     /// Memory for each node's log store, MiB.
     #[arg(long, default_value_t = 32)]
     log_memory_mib: u64,
@@ -254,6 +264,13 @@ async fn start_zslg(args: &Args, root: &Path, rig: &mut Rig) -> Vec<Node> {
         if let Some(ms) = args.snapshot_interval_ms {
             cfg.snapshot_interval = Duration::from_millis(ms);
         }
+        if let Some(ms) = args.cutoff_ms {
+            cfg.snapshot_cutoff_timeout = Duration::from_millis(ms);
+        }
+        if let Some(ms) = args.quorum_poll_ms {
+            cfg.learner_quorum_poll_interval = Duration::from_millis(ms);
+        }
+        cfg.storage_max_open_files = args.log_open_files;
         let node = ReplicaNode::start(cfg)
             .boxed()
             .await

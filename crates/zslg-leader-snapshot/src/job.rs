@@ -92,7 +92,7 @@ pub fn spawn_snapshot<E>(
 /// loop-back is safe without depending on those staying transient. Being
 /// start-to-start, it delays a chunk that outran it not at all; the cost is a
 /// drain capped near ten chunks/s when a chunk finishes inside the floor.
-pub const SNAPSHOT_LOOP_FLOOR: Duration = Duration::from_millis(100);
+pub const SNAPSHOT_LOOP_FLOOR: Duration = Duration::from_millis(25);
 
 /// Bound the `snapshot build failed; will retry` warn under a sustained
 /// `StableLogBehindManifest` stall — without the gate that path logs one warn
