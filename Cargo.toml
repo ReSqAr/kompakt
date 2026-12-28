@@ -57,6 +57,10 @@ tracing-subscriber = { version = "0", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4"] }
 zstd = { version = "0", default-features = false }
 
+kmpk-clock = { path = "crates/kmpk-clock" }
+kmpk-node = { path = "crates/kmpk-node" }
+kmpk-order = { path = "crates/kmpk-order" }
+kmpk-types = { path = "crates/kmpk-types" }
 btrb = { path = "crates/btrb" }
 bytesize = { path = "crates/bytesize" }
 crossbeam-combinators = { path = "crates/crossbeam-combinators" }

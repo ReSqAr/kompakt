@@ -576,6 +576,9 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "bytesize"
@@ -1843,6 +1846,48 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "kmpk-clock"
+version = "0.1.0"
+dependencies = [
+ "kmpk-types",
+]
+
+[[package]]
+name = "kmpk-node"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "kmpk-clock",
+ "kmpk-order",
+ "kmpk-types",
+]
+
+[[package]]
+name = "kmpk-order"
+version = "0.1.0"
+dependencies = [
+ "kmpk-types",
+ "proptest",
+]
+
+[[package]]
+name = "kmpk-sim"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "kmpk-node",
+ "kmpk-types",
+]
+
+[[package]]
+name = "kmpk-types"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "serde",
 ]
 
 [[package]]

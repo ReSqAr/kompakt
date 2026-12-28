@@ -1,0 +1,19 @@
+[package]
+name = "kmpk-sim"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ReSqAr/kompakt"
+description = "A deterministic simulator for kmpk clusters: seeded faults, a virtual clock and the invariants every run must keep"
+publish = false
+
+[dependencies]
+bytes = { workspace = true }
+kmpk-node = { workspace = true }
+kmpk-types = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.layer]
+role = "application"
