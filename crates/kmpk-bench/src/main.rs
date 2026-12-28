@@ -14,7 +14,7 @@ use bytesize::ByteSize;
 use clap::Parser;
 use kmpk_server::{Observer, Options, Server};
 use kmpk_store::StableRecord;
-use kmpk_types::{NodeId, Position};
+use kmpk_types::{Hlc, NodeId, Position};
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -118,6 +118,8 @@ impl Observer for StableLag {
             }
         }
     }
+
+    fn settled(&mut self, _: Hlc) {}
 }
 
 struct Load {

@@ -39,7 +39,7 @@ mod viewchange;
 
 use bytes::Bytes;
 use kmpk_clock::Clock;
-use kmpk_types::{Ballot, Cursor, Entry, Msg, NodeId, Position, StreamId, View, ViewNo};
+use kmpk_types::{Ballot, Cursor, Entry, Hlc, Msg, NodeId, Position, StreamId, View, ViewNo};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use stream::Stream;
 
@@ -183,6 +183,12 @@ pub enum Effect {
         seq: u64,
         entry: Entry,
     },
+    /// Every entry stamped at or below this has been handed out as stable,
+    /// or never will be. Only ever rises, and never past the last stable
+    /// entry: what a stream has closed binds its origin, not the origins of
+    /// the view after, which are bound only to stamp above that view's
+    /// floor.
+    Settled(Hlc),
 }
 
 /// What waits for the disk.
@@ -216,6 +222,9 @@ pub struct Node {
     queued: VecDeque<(u64, Bytes)>,
     cursor: Cursor,
     read_ahead: stable::ReadAhead,
+    settled: Hlc,
+    /// The stamp of the last entry handed out as stable since the start.
+    last_stable: Hlc,
     voting: viewchange::Voting,
     catchup: catchup::Catchup,
     last_heard: BTreeMap<NodeId, u64>,
@@ -252,6 +261,8 @@ impl Node {
             queued: VecDeque::new(),
             cursor,
             read_ahead: stable::ReadAhead::default(),
+            settled: Hlc::ZERO,
+            last_stable: Hlc::ZERO,
             voting: viewchange::Voting::default(),
             catchup: catchup::Catchup::default(),
             last_heard: BTreeMap::new(),

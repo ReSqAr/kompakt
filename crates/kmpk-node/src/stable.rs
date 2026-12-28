@@ -48,6 +48,21 @@ impl ReadAhead {
 }
 
 impl Node {
+    /// The merge is waiting. Whatever comes next is stamped above the
+    /// lowest of: the entries in hand, and what the other streams closed.
+    fn settle(&mut self, floor: Hlc, fronts: &[Front], out: &mut Vec<Effect>) {
+        let settled = fronts
+            .iter()
+            .map(|f| f.next.map_or(f.closed, Hlc::pred))
+            .min()
+            .unwrap_or(Hlc::ZERO)
+            .min(self.last_stable.max(floor));
+        if settled > self.settled && settled < Hlc::MAX {
+            self.settled = settled;
+            out.push(Effect::Settled(settled));
+        }
+    }
+
     fn peek(&mut self, id: StreamId, seq: u64, log: &dyn LogRead) -> Option<Entry> {
         if let Some(entry) = self.streams.get(&id).and_then(|s| s.get(seq)) {
             return Some(entry.clone());
@@ -62,7 +77,11 @@ impl Node {
             if draining > self.cur {
                 break;
             }
-            let Some(origins) = self.views.get(&draining).map(|v| v.origins.clone()) else {
+            let Some((origins, floor)) = self
+                .views
+                .get(&draining)
+                .map(|v| (v.origins.clone(), v.floor))
+            else {
                 break;
             };
             let seals = self
@@ -116,6 +135,7 @@ impl Node {
 
             let Some(origin) = kmpk_order::next(&fronts) else {
                 if !drained {
+                    self.settle(floor, &fronts, out);
                     break;
                 }
                 // The sealed view has gone out whole: on to the next. Its
@@ -138,6 +158,7 @@ impl Node {
             };
             self.cursor.emitted.insert(origin, seq);
             self.cursor.index = self.cursor.index.saturating_add(1);
+            self.last_stable = entry.hlc;
             if let Some(stream) = self.streams.get_mut(&id) {
                 stream.emitted = stream.emitted.max(seq);
             }

@@ -1,0 +1,33 @@
+[package]
+name = "kmpk-nvzn-bench"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ReSqAr/kompakt"
+description = "nvzn on kmpk: the log ports nvzn folds from, served by a kmpk node, and a load generator that runs the same projections on zslg and on kmpk"
+publish = false
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+bytesize = { workspace = true }
+clap = { workspace = true }
+crossbeam-channel = { workspace = true }
+crossbeam-combinators = { workspace = true }
+futures = { workspace = true }
+kmpk-node = { workspace = true }
+kmpk-server = { workspace = true }
+kmpk-store = { workspace = true }
+kmpk-types = { workspace = true }
+nvzn = { workspace = true }
+serde = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-util = { workspace = true }
+zslg = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.layer]
+role = "application"

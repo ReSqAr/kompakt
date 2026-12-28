@@ -28,7 +28,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use kmpk_net::{Net, Outbox};
 use kmpk_node::{Config, Effect, Input, Node};
 use kmpk_store::{StableRecord, Store};
-use kmpk_types::{Msg, NodeId, Position, StreamId, View};
+use kmpk_types::{Hlc, Msg, NodeId, Position, StreamId, View};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
@@ -68,6 +68,9 @@ pub trait Observer: Send + 'static {
     /// The next entries of the stable order. They are readable from the
     /// store by the time this is called.
     fn stable(&mut self, records: &[StableRecord]);
+    /// Every entry stamped at or below `through` has been handed out as
+    /// stable, or never will be.
+    fn settled(&mut self, through: Hlc);
 }
 
 /// An observer for a node nobody watches.
@@ -76,6 +79,7 @@ pub struct Unobserved;
 impl Observer for Unobserved {
     fn tentative(&mut self, _: Position, _: &Bytes) {}
     fn stable(&mut self, _: &[StableRecord]) {}
+    fn settled(&mut self, _: Hlc) {}
 }
 
 pub struct Options {
@@ -382,6 +386,7 @@ impl<O: Observer> Driver<O> {
             .filter(|e| matches!(e, Effect::Stable { .. }))
             .count();
         index = index.saturating_sub(u64::try_from(stable_count).unwrap_or(u64::MAX));
+        let mut settled = None;
         let mut sends = Vec::new();
         let mut done = Vec::new();
         for effect in effects.drain(..) {
@@ -402,6 +407,7 @@ impl<O: Observer> Driver<O> {
                     };
                     self.observer.tentative(at, &entry.payload);
                 }
+                Effect::Settled(through) => settled = Some(through),
                 Effect::Stable { stream, seq, entry } => {
                     index = index.saturating_add(1);
                     writes.stable(index, stream, seq)?;
@@ -446,6 +452,9 @@ impl<O: Observer> Driver<O> {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = index;
             self.progress.moved.notify_all();
+        }
+        if let Some(through) = settled {
+            self.observer.settled(through);
         }
         Ok(())
     }

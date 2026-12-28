@@ -93,6 +93,7 @@ struct Host {
     saved: (usize, Cursor),
     /// The stamp of the last stable entry handed out since the node started.
     last_stamp: Option<(kmpk_types::Hlc, NodeId)>,
+    settled: kmpk_types::Hlc,
 }
 
 /// When a write was submitted, acknowledged and stable, in virtual ms.
@@ -173,6 +174,7 @@ impl World {
             stable: Vec::new(),
             saved: (0, Cursor::start()),
             last_stamp: None,
+            settled: kmpk_types::Hlc::ZERO,
         };
         self.hosts.insert(id, host);
         self.boot(id, founding);
@@ -199,6 +201,7 @@ impl World {
         let (len, cursor) = host.saved.clone();
         host.stable.truncate(len);
         host.last_stamp = None;
+        host.settled = kmpk_types::Hlc::ZERO;
         let mut out = Vec::new();
         let node = Node::start(
             cfg,
@@ -352,6 +355,12 @@ impl World {
                     }
                 }
                 Effect::Tentative { .. } => {}
+                Effect::Settled(hlc) => {
+                    if let Some(host) = self.hosts.get_mut(&id) {
+                        assert!(host.settled < hlc, "node {id:?}: settled goes backwards");
+                        host.settled = hlc;
+                    }
+                }
                 Effect::Stable { stream, seq, entry } => {
                     let Some(host) = self.hosts.get_mut(&id) else {
                         continue;
@@ -360,6 +369,11 @@ impl World {
                         let timing = self.timings.entry(u64::from_le_bytes(raw)).or_default();
                         timing.stable.entry(id).or_insert(self.now);
                     }
+                    assert!(
+                        host.settled < entry.hlc,
+                        "node {id:?}: stable entry at {:?}, below what was settled",
+                        entry.hlc
+                    );
                     let stamp = (entry.hlc, stream.origin);
                     assert!(
                         host.last_stamp < Some(stamp),

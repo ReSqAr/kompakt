@@ -1891,6 +1891,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmpk-nvzn-bench"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "bytesize",
+ "clap",
+ "crossbeam-channel",
+ "crossbeam-combinators",
+ "futures",
+ "kmpk-node",
+ "kmpk-server",
+ "kmpk-store",
+ "kmpk-types",
+ "nvzn",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "zslg",
+]
+
+[[package]]
 name = "kmpk-order"
 version = "0.1.0"
 dependencies = [
