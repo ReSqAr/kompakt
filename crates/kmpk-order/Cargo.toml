@@ -17,4 +17,4 @@ proptest = { workspace = true }
 workspace = true
 
 [package.metadata.layer]
-role = "procedure"
+role = "library"

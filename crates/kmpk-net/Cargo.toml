@@ -1,0 +1,21 @@
+[package]
+name = "kmpk-net"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ReSqAr/kompakt"
+description = "How kmpk nodes talk: one TCP connection per direction, length-prefixed postcard frames"
+publish = false
+
+[dependencies]
+crossbeam-channel = { workspace = true }
+kmpk-types = { workspace = true }
+postcard = { workspace = true }
+socket2 = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.layer]
+role = "implementation"

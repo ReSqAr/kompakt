@@ -15,4 +15,4 @@ serde = { workspace = true, features = ["derive"] }
 workspace = true
 
 [package.metadata.layer]
-role = "types"
+role = "library"

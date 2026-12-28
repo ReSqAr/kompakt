@@ -1,0 +1,28 @@
+[package]
+name = "kmpk-server"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ReSqAr/kompakt"
+description = "A running kmpk node: the state machine driven by a thread, with its store, its transport and a sync thread"
+publish = false
+
+[dependencies]
+bytes = { workspace = true }
+bytesize = { workspace = true }
+crossbeam-channel = { workspace = true }
+kmpk-net = { workspace = true }
+kmpk-node = { workspace = true }
+kmpk-store = { workspace = true }
+kmpk-types = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.layer]
+role = "assembly"

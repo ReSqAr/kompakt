@@ -1849,10 +1849,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmpk-bench"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "bytesize",
+ "clap",
+ "kmpk-node",
+ "kmpk-server",
+ "kmpk-store",
+ "kmpk-types",
+ "tempfile",
+]
+
+[[package]]
 name = "kmpk-clock"
 version = "0.1.0"
 dependencies = [
  "kmpk-types",
+]
+
+[[package]]
+name = "kmpk-net"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "kmpk-types",
+ "postcard",
+ "socket2",
+ "tracing",
 ]
 
 [[package]]
@@ -1874,12 +1899,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmpk-server"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "bytesize",
+ "crossbeam-channel",
+ "kmpk-net",
+ "kmpk-node",
+ "kmpk-store",
+ "kmpk-types",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "kmpk-sim"
 version = "0.1.0"
 dependencies = [
  "bytes",
  "kmpk-node",
  "kmpk-types",
+]
+
+[[package]]
+name = "kmpk-store"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "bytesize",
+ "kmpk-node",
+ "kmpk-types",
+ "postcard",
+ "rocksdb-kit",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
