@@ -321,6 +321,50 @@ fn rss_mib(field: &str) -> f64 {
     kb / 1024.0
 }
 
+/// CPU time of the process's threads, by thread name, most first. Threads
+/// that have ended are the difference to the process's total.
+fn cpu_by_thread() -> String {
+    let ticks = |stat: &str| -> u64 {
+        // Fields after the name, which may itself hold spaces: utime and
+        // stime are the 12th and 13th.
+        let rest = stat.rsplit_once(") ").map_or("", |(_, rest)| rest);
+        let mut fields = rest.split_whitespace().skip(11);
+        let utime: u64 = fields.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let stime: u64 = fields.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        utime.saturating_add(stime)
+    };
+    let mut by_name: BTreeMap<String, u64> = BTreeMap::new();
+    let mut live = 0u64;
+    for task in std::fs::read_dir("/proc/self/task")
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let Ok(stat) = std::fs::read_to_string(task.path().join("stat")) else {
+            continue;
+        };
+        let name = stat
+            .split_once('(')
+            .and_then(|(_, rest)| rest.rsplit_once(')'))
+            .map_or("?", |(name, _)| name)
+            .trim_end_matches(|c: char| c.is_ascii_digit() || c == '-' || c == ':')
+            .to_owned();
+        let used = ticks(&stat);
+        live = live.saturating_add(used);
+        *by_name.entry(name).or_default() += used;
+    }
+    let total = std::fs::read_to_string("/proc/self/stat").map_or(0, |s| ticks(&s));
+    by_name.insert("(ended threads)".into(), total.saturating_sub(live));
+    let mut sorted: Vec<(String, u64)> = by_name.into_iter().collect();
+    sorted.sort_by_key(|(_, used)| Reverse(*used));
+    sorted
+        .iter()
+        .filter(|(_, used)| *used >= 20)
+        .map(|(name, used)| format!("{name} {:.1}", *used as f64 / 100.0))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 type Waiting = tokio::sync::mpsc::UnboundedSender<(zslg::Hlc, Instant)>;
 
 /// Record, for every acknowledged write, when the fold has passed it.
@@ -373,7 +417,12 @@ async fn main() {
     let stop = Arc::new(AtomicBool::new(false));
     let memo = "m".repeat(args.memo_bytes);
 
+    // When slow writes were submitted, in tenths of a second since the start.
+    let slow: Arc<Mutex<BTreeMap<u128, (u64, u128)>>> = Arc::default();
+    let epoch = Instant::now();
+
     let pacer = {
+        let slow = Arc::clone(&slow);
         let (nodes, trackers, args) = (nodes.clone(), trackers.clone(), args.clone());
         let (acked, count, failed, stop) = (
             Arc::clone(&acked),
@@ -402,11 +451,20 @@ async fn main() {
                     .collect();
                 let (acked, count, failed) =
                     (Arc::clone(&acked), Arc::clone(&count), Arc::clone(&failed));
+                let slow = Arc::clone(&slow);
                 tokio::spawn(async move {
                     let started = Instant::now();
                     match node.writer.write(&events).await {
                         Ok(id) => {
-                            acked.record(started.elapsed());
+                            let took = started.elapsed();
+                            if took > Duration::from_millis(50) {
+                                let at = started.duration_since(epoch).as_millis() / 100;
+                                let mut slow = slow.lock().expect("slow");
+                                let entry = slow.entry(at).or_default();
+                                entry.0 += 1;
+                                entry.1 = entry.1.max(took.as_millis());
+                            }
+                            acked.record(took);
                             count.fetch_add(1, Ordering::Relaxed);
                             let _ = tracker.send((id.hlc(), started));
                         }
@@ -471,6 +529,16 @@ async fn main() {
     );
     acked.report("acknowledged");
     folded.report("in the stable state");
+    let slow = slow.lock().expect("slow");
+    if !slow.is_empty() {
+        println!("  writes acknowledged after more than 50 ms, by when they were submitted:");
+        for (at, (n, max)) in slow.iter() {
+            #[allow(clippy::cast_precision_loss, reason = "a time for display")]
+            let secs = *at as f64 / 10.0;
+            println!("    {secs:>5.1}s  {n:>5} writes, slowest {max} ms");
+        }
+    }
+    println!("  cpu seconds by thread: {}", cpu_by_thread());
     println!(
         "  the folds took {:.1}s to finish after the load stopped",
         settle.elapsed().as_secs_f64()
