@@ -63,6 +63,8 @@ pub struct StableLog {
     /// — no payload crosses it, and a level cannot lag.
     pub(crate) watermark: Arc<LevelSetter<Option<Hlc>>>,
     pub(crate) watermark_level: Level<Option<Hlc>>,
+    /// Set when the stable entries live in the local store's rows.
+    pub(crate) merged: Option<Arc<crate::merged::Merged>>,
 }
 
 impl StableLog {
@@ -72,19 +74,25 @@ impl StableLog {
     /// HLC — local reality, nothing more. Production callers go through
     /// [`spawn_stable_store`].
     pub async fn open(config: &StableLogConfig, storage: Arc<Storage>) -> Result<Self, Error> {
-        Self::open_sized(storage, config.subscriber_queue_capacity).await
+        Self::open_sized(storage, config.subscriber_queue_capacity, config.merged).await
     }
 
     /// Open on an existing [`Storage`] at the default broadcast depth, for the
     /// harnesses that share one DB between this log and other stores.
     pub async fn open_on(storage: Arc<Storage>) -> Result<Self, Error> {
-        Self::open_sized(storage, StableLogConfig::DEFAULT_SUBSCRIBER_QUEUE_CAPACITY).await
+        Self::open_sized(
+            storage,
+            StableLogConfig::DEFAULT_SUBSCRIBER_QUEUE_CAPACITY,
+            false,
+        )
+        .await
     }
 
     /// The storage boundary: an injected [`Storage`] plus the broadcast depth.
     pub(crate) async fn open_sized(
         storage: Arc<Storage>,
         subscriber_queue_capacity: std::num::NonZeroUsize,
+        merged: bool,
     ) -> Result<Self, Error> {
         // Genuine corruption is fatal here too: although every byte is
         // re-derivable from object-store snapshots, a corrupt stable log is
@@ -108,6 +116,26 @@ impl StableLog {
         // manifest re-delivered after a restart re-raises it through
         // `record_end_hlc`.
         let end_hlc = frontier_hlc.and_then(settled_below);
+        // A merged log keeps range records under the same family, read back
+        // whole: they say where the stable entries are in the local store.
+        let (end_index, frontier_hlc, end_hlc, merged) = if merged {
+            let storage_cl = Arc::clone(&storage);
+            let loaded = tokio::task::spawn_blocking(move || crate::merged::load(&storage_cl))
+                .await
+                .to_storage("merged stable log recovery panicked")??;
+            let merged = crate::merged::Merged {
+                gate: parking_lot::RwLock::new(()),
+                checkpoints: SyncMutex::new(loaded.checkpoints),
+            };
+            (
+                loaded.end_index,
+                loaded.end_hlc,
+                loaded.end_hlc,
+                Some(Arc::new(merged)),
+            )
+        } else {
+            (end_index, frontier_hlc, end_hlc, None)
+        };
         // Republish the frontier gauge from the recovered value (it is
         // otherwise only set on writes — see the replica log's open for the
         // restart-shows-zero artifact this avoids).
@@ -132,7 +160,20 @@ impl StableLog {
             events_registry,
             watermark: Arc::new(watermark),
             watermark_level,
+            merged,
         })
+    }
+
+    fn shared(&self, merged: &Arc<crate::merged::Merged>) -> crate::merged::Shared {
+        crate::merged::Shared {
+            storage: Arc::clone(&self.storage),
+            end_index: Arc::clone(&self.end_index),
+            end_hlc: Arc::clone(&self.end_hlc),
+            frontier_hlc: Arc::clone(&self.frontier_hlc),
+            events: Arc::clone(&self.events),
+            watermark: Arc::clone(&self.watermark),
+            merged: Arc::clone(merged),
+        }
     }
 }
 
@@ -181,6 +222,14 @@ impl zslg_log::StableLogSnapshot for StableLog {
                 .dedup_by_key::<LogIndex>()
                 .filter_above::<LogIndex>(end)
                 .ordered::<crossbeam_combinators::Contiguous<LogIndex>>(end, "stable log loader");
+            if let Some(merged) = &self.merged {
+                let shared = self.shared(merged);
+                let total = tokio::task::spawn_blocking(move || shared.load(entries))
+                    .await
+                    .to_storage("merged load spawn_blocking panicked")??;
+                probe.finish(OpState::Success);
+                return Ok::<_, Error>(total);
+            }
             let appender = BatchAppender {
                 rx: entries,
                 storage: Arc::clone(&self.storage),
@@ -211,6 +260,12 @@ impl zslg_log::StableLogSnapshot for StableLog {
             // body), so the read-check-store below cannot interleave with the
             // append path's watermark store.
             let _g = self.write_lock.lock().await;
+            if let Some(merged) = &self.merged {
+                let shared = self.shared(merged);
+                return tokio::task::spawn_blocking(move || shared.settle(end_hlc))
+                    .await
+                    .to_storage("merged settle spawn_blocking panicked")?;
+            }
             let advanced = {
                 let mut guard = self.end_hlc.lock();
                 let prev = *guard;
@@ -258,6 +313,20 @@ impl zslg_log::StableLogSnapshot for StableLog {
             // `(after, until)`, scanned as the inclusive `[from, until)` storage
             // takes, off a blocking scan through a bounded channel.
             let from = LogIndex::next_after(after);
+            if let Some(merged) = &self.merged {
+                let shared = self.shared(merged);
+                let out: Channel<Result<(LogIndex, Data), Error>, Finite> =
+                    Channel::produce_blocking(32, "StableLogSnapshot::range", move |feed| {
+                        let scan = shared.range(from, until, &mut |idx, data| {
+                            feed.send(Ok((idx, data))).is_ok()
+                        });
+                        if let Err(e) = scan {
+                            let _ = feed.send(Err(e));
+                        }
+                        feed.close()
+                    });
+                return out.err_into();
+            }
             let storage = Arc::clone(&self.storage);
             Channel::produce_blocking(32, "StableLogSnapshot::range", move |feed| {
                 let mut decode_err: Option<Error> = None;
@@ -290,7 +359,35 @@ impl zslg_log::StableLogSnapshot for StableLog {
         out.err_into()
     }
 
+    async fn adopt_manifest(
+        &self,
+        manifest: &zslg_consensus::RaftManifestState,
+    ) -> Result<bool, zslg_log::Error> {
+        let Some(merged) = &self.merged else {
+            return Ok(false);
+        };
+        async {
+            let _g = self.write_lock.lock().await;
+            let shared = self.shared(merged);
+            let manifest = manifest.clone();
+            tokio::task::spawn_blocking(move || shared.adopt(&manifest))
+                .await
+                .to_storage("merged adopt spawn_blocking panicked")?
+        }
+        .await
+        .map_err(Into::into)
+    }
+
+    fn hold_watermark(&self) -> Option<Box<dyn zslg_log::Held + '_>> {
+        let merged = self.merged.as_ref()?;
+        Some(Box::new(merged.gate.read()))
+    }
+
     fn set_purge_threshold(&self, hlc_threshold: Hlc) -> Result<(), zslg_log::Error> {
+        if self.merged.is_some() {
+            // The rows are the local store's, and it does not purge either.
+            return Ok(());
+        }
         let run = || -> Result<(), Error> {
             // Mirror `ReplicaLogStore::set_purge_threshold`: cap the threshold at
             // `frontier_hlc − 1`, the largest value that leaves the frontier entry

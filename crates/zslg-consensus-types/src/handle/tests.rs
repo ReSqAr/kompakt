@@ -75,6 +75,7 @@ fn apply_joint_then_single_clears_next() {
 fn apply_manifest_publishes_full_list() {
     let s = RaftStateHandle::new();
     let m1 = SnapshotMetadata {
+        digest: 0,
         start_hlc: Hlc(0),
         end_hlc: Hlc(1234),
         start_index: LogIndex(0),

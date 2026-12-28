@@ -152,6 +152,9 @@ impl BatchIntegrator {
         max_batch: usize,
         barriers: &mut Vec<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<BatchOutcome, Error> {
+        // Held until the batch is committed: a log that keeps its stable
+        // entries in these rows must not gain one at or below its end.
+        let _held = store.stable_log.hold_watermark();
         let end_hlc = store.stable_log.end_hlc();
         let mut sub_cursors: HashMap<NodeId, LogIndex> = HashMap::new();
         // Staged data rows: the id (which is the primary, and whose HLC is the

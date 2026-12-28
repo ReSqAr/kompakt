@@ -34,6 +34,23 @@ impl DataId {
         Self(bytes)
     }
 
+    /// A well-mixed 64-bit digest of the id. Sums of these (wrapping) compare
+    /// two sets of ids without comparing the ids.
+    #[must_use]
+    pub fn digest(self) -> u64 {
+        // The four words folded through a 64-bit mixer, so that sums of
+        // digests over different sets of ids do not line up by accident.
+        let mut acc = 0x9E37_79B9_7F4A_7C15_u64;
+        for word in self.0.as_chunks::<8>().0 {
+            let word = u64::from_be_bytes(*word);
+            acc = (acc ^ word).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            acc ^= acc >> 31;
+            acc = acc.wrapping_mul(0x94D0_49BB_1331_11EB);
+            acc ^= acc >> 29;
+        }
+        acc
+    }
+
     /// The creation HLC, extracted from bytes 0..8.
     #[must_use]
     #[allow(

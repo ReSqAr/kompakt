@@ -143,6 +143,9 @@ pub async fn create_snapshot_entry(
         .into_channel()
         .take_at_least::<Hlc>(cap);
 
+    let digest = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let digest_in = Arc::clone(&digest);
+
     type PeekOk = Option<(Channel<Result<SnapshotEntry, Error>, Finite>, Hlc)>;
 
     // The peek: it runs before the upload starts, so an empty window creates no
@@ -171,6 +174,12 @@ pub async fn create_snapshot_entry(
         let mut next_index = next_index_start;
         let entries = Channel::once(Ok(first)).chain(window).map(move |r| {
             r.map(|data| {
+                // Only this closure writes it, one entry at a time.
+                let sum = digest_in.load(std::sync::atomic::Ordering::Relaxed);
+                digest_in.store(
+                    sum.wrapping_add(data.data_id.digest()),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 let global_index = LogIndex(next_index);
                 next_index = next_index.saturating_add(1);
                 SnapshotEntry { global_index, data }
@@ -227,6 +236,7 @@ pub async fn create_snapshot_entry(
                 start_index,
                 end_index,
                 snapshot_id,
+                digest: digest.load(std::sync::atomic::Ordering::Relaxed),
             },
         }),
         entries: entry_count,

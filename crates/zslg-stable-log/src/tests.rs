@@ -603,7 +603,7 @@ async fn a_watermark_never_covers_an_hlc_group_split_across_batches() {
     let dir = tempfile::tempdir().expect("tempdir");
     let storage = crate::testing::open_for_test(&dir.path().join("stable")).expect("storage");
     // Deep enough to hold every event of the load without a hang-up.
-    let log = StableLog::open_sized(storage, bytesize::nonzero(1024))
+    let log = StableLog::open_sized(storage, bytesize::nonzero(1024), false)
         .await
         .expect("open");
     let mut events = log.subscribe_events();

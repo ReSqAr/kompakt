@@ -277,6 +277,7 @@ impl FollowerNodeConfig {
     pub fn stable_log_config(&self) -> zslg_learner::StableLogConfig {
         zslg_learner::StableLogConfig {
             subscriber_queue_capacity: self.stable_log_subscriber_queue_capacity,
+            merged: false,
         }
     }
 

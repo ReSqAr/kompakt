@@ -1912,6 +1912,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "zslg",
+ "zslg-stable-log",
 ]
 
 [[package]]
@@ -6064,6 +6065,7 @@ name = "zslg-stable-log"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "bytesize",
  "crossbeam-combinators",
  "error-union",

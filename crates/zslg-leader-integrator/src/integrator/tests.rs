@@ -116,6 +116,7 @@ impl StateReplicator for FakeRaft {
 
 fn meta(start: u64, end: u64, seed: u64) -> SnapshotMetadata {
     SnapshotMetadata {
+        digest: 0,
         start_hlc: Hlc(start),
         end_hlc: Hlc(end),
         start_index: LogIndex(start),

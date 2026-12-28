@@ -11,6 +11,7 @@ publish = false
 zslg-error = { workspace = true }
 postcard = { workspace = true, features = ["alloc", "use-std"] }
 async-trait = { workspace = true }
+bytes = { workspace = true }
 bytesize = { workspace = true }
 crossbeam-combinators = { workspace = true }
 error-union = { workspace = true }

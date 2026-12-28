@@ -37,6 +37,9 @@ pub async fn integrate_manifest(
         manifest_entries = manifest_state.manifest.len(),
         "integrating stable-log manifest from object store",
     );
+    if stable_log.adopt_manifest(manifest_state).await? {
+        return Ok(());
+    }
     let rx = archive.stream(ArchiveBounds {
         after: stable_log.end_index(),
         until: ArchiveUpperBound::Unbounded,

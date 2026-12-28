@@ -179,7 +179,12 @@ impl ReplicaNodeConfig {
     pub fn learner_config(&self) -> LearnerConfig {
         LearnerConfig {
             fetch_sweep_interval: self.learner_fetch_sweep_interval,
-            purge_grace_period: self.learner_purge_grace_period,
+            // A merged stable log lives in the local store's rows: never purge.
+            purge_grace_period: if self.stable_log_merged {
+                std::time::Duration::MAX
+            } else {
+                self.learner_purge_grace_period
+            },
             local_store_flush_interval: self.learner_local_store_flush_interval,
             local_store_dedup_ring: self.learner_local_store_dedup_ring,
             local_store_integrate_channel_capacity: self
@@ -212,6 +217,7 @@ impl ReplicaNodeConfig {
     pub fn stable_log_config(&self) -> zslg_learner::StableLogConfig {
         zslg_learner::StableLogConfig {
             subscriber_queue_capacity: self.stable_log_subscriber_queue_capacity,
+            merged: self.stable_log_merged,
         }
     }
 

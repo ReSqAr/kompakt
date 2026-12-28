@@ -446,6 +446,7 @@ async fn commit_foreign_snapshot(sys: &TestNode) {
     });
     let mut manifest = cur.manifest_state.manifest.clone();
     manifest.push(zslg_snapshot::SnapshotMetadata {
+        digest: 0,
         start_hlc: hlc,
         end_hlc: hlc,
         start_index: LogIndex(start_index),

@@ -27,6 +27,7 @@ mod config;
 mod engine;
 mod key;
 mod log;
+mod merged;
 pub mod metrics;
 mod purge;
 mod snapshot_loader;
@@ -44,6 +45,7 @@ mod tests;
 
 pub use config::StableLogConfig;
 pub use log::{StableLog, spawn_stable_store};
+pub use merged::merged_counts;
 
 /// The settled prefix of the log, keyed by global `LogIndex`.
 pub const STABLE_LOG_CF: ColumnFamily = ColumnFamily::new("stable_log");

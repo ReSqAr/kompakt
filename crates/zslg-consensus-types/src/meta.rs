@@ -316,6 +316,7 @@ mod tests {
 
     fn sample_snapshot_meta(start: u64, end: u64, sid: u64) -> SnapshotMetadata {
         SnapshotMetadata {
+            digest: 0,
             start_hlc: Hlc(start),
             end_hlc: Hlc(end),
             start_index: LogIndex(start),

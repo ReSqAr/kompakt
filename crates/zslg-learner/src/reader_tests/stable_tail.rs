@@ -160,6 +160,7 @@ async fn stable_tail_serves_purged_prefix_from_object_store() {
     let mut rs = zslg_consensus::RaftState::empty();
     rs.manifest_state = RaftManifestState {
         manifest: vec![SnapshotMetadata {
+            digest: 0,
             start_hlc: Hlc(100),
             end_hlc: Hlc(104),
             start_index: LogIndex(0),

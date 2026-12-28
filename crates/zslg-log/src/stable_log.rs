@@ -30,6 +30,11 @@ use zslg_log_types::LogIndex;
 use zslg_log_types::{Data, SnapshotEntry, StableLogEvent};
 use zslg_time_types::Hlc;
 
+/// A guard, held for its lifetime only.
+pub trait Held {}
+
+impl<T: ?Sized> Held for T {}
+
 #[async_trait::async_trait]
 pub trait StableLogSnapshot: Send + Sync + 'static {
     /// Recomputed from the log itself on open, so it cannot drift: there is no
@@ -95,4 +100,21 @@ pub trait StableLogSnapshot: Send + Sync + 'static {
     /// (`max_key`/`end_index`) is never dropped. Driven by the stable-log
     /// purge worker (`stable_log::purge`).
     fn set_purge_threshold(&self, hlc_threshold: Hlc) -> Result<(), crate::Error>;
+
+    /// Bring the log up to `manifest` without loading its snapshots, if the
+    /// log can tell that it already holds their entries. `false`: it cannot,
+    /// load them with [`append`](Self::append).
+    async fn adopt_manifest(
+        &self,
+        _manifest: &zslg_consensus_types::RaftManifestState,
+    ) -> Result<bool, crate::Error> {
+        Ok(false)
+    }
+
+    /// Hold [`end_hlc`](Self::end_hlc) still while the returned guard lives.
+    /// A writer that must not add anything at or below it reads it and writes
+    /// under the guard. `None`: this log has no need of that.
+    fn hold_watermark(&self) -> Option<Box<dyn Held + '_>> {
+        None
+    }
 }

@@ -130,6 +130,7 @@ async fn manifest_command_advances_published_watermark() {
             ReplicatedRaftState {
                 replica: ReplicaMembership::single(all_nodes),
                 manifest: vec![SnapshotMetadata {
+                    digest: 0,
                     start_hlc: Hlc(0),
                     end_hlc: Hlc(7777),
                     start_index: LogIndex(0),

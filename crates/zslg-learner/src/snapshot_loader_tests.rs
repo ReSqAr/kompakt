@@ -147,6 +147,7 @@ fn entries(range: std::ops::RangeInclusive<u64>) -> Vec<SnapshotEntry> {
 
 fn meta(id: SnapshotId, start: u64, end: u64) -> SnapshotMetadata {
     SnapshotMetadata {
+        digest: 0,
         start_hlc: Hlc(100 + start),
         end_hlc: Hlc(100 + end),
         start_index: LogIndex(start),

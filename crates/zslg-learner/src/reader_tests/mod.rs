@@ -397,6 +397,7 @@ pub(super) fn covering_manifest(
     let mut rs = zslg_consensus::RaftState::empty();
     rs.manifest_state = RaftManifestState {
         manifest: vec![SnapshotMetadata {
+            digest: 0,
             start_hlc: Hlc(100),
             end_hlc,
             start_index: LogIndex(0),

@@ -94,6 +94,11 @@ pub struct SnapshotMetadata {
     pub start_index: LogIndex,
     pub end_index: LogIndex,
     pub snapshot_id: SnapshotId,
+    /// The sum of [`DataId::digest`](zslg_log_types::DataId::digest) over the
+    /// snapshot's entries, wrapping; zero when it is not known. A node whose
+    /// own entries in the snapshot's range sum to the same, and number the
+    /// same, holds exactly the snapshot and need not load it.
+    pub digest: u64,
 }
 
 /// How hard zstd works on a snapshot object. The *algorithm* is not a choice —

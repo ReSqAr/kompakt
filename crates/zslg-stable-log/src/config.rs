@@ -21,6 +21,10 @@ pub struct StableLogConfig {
     /// missed from the durable log, so a shallow queue costs re-scans
     /// (`zslg_stable_read_resyncs_total`), not data.
     pub subscriber_queue_capacity: std::num::NonZeroUsize,
+    /// Keep the stable entries in the local store's rows instead of a copy
+    /// of their own (see `merged.rs`). The node must then never purge the
+    /// local store, and a store written one way cannot be opened the other.
+    pub merged: bool,
 }
 
 impl StableLogConfig {
@@ -36,6 +40,7 @@ impl StableLogConfig {
     pub fn for_test() -> Self {
         Self {
             subscriber_queue_capacity: Self::DEFAULT_SUBSCRIBER_QUEUE_CAPACITY,
+            merged: false,
         }
     }
 

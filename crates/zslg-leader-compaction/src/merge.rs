@@ -209,6 +209,12 @@ async fn merge_group(
         start_index: first.start_index,
         end_index: last.end_index,
         snapshot_id: new_id,
+        // Sums add up, unless a part's is not known.
+        digest: if group.iter().all(|m| m.digest != 0) {
+            group.iter().fold(0u64, |sum, m| sum.wrapping_add(m.digest))
+        } else {
+            0
+        },
     };
 
     // The sources in manifest order, each opened only when the one before it
@@ -264,6 +270,7 @@ mod tests {
 
     fn meta(start_ms: u64, end_ms: u64, id: u64) -> SnapshotMetadata {
         SnapshotMetadata {
+            digest: 0,
             start_hlc: Hlc::from_parts(HlcParts {
                 physical_ms: start_ms,
                 logical: 0,
@@ -366,6 +373,7 @@ mod tests {
                     logical: 0,
                 });
                 out.push(SnapshotMetadata {
+                    digest: 0,
                     start_hlc: start,
                     end_hlc: start,
                     start_index: LogIndex(index),

@@ -139,6 +139,9 @@ struct Args {
     /// what its subscribers are woken for.
     #[arg(long, default_value_t = 0)]
     live_linger_us: u64,
+    /// zslg: keep the stable log in the local store's rows instead of a copy.
+    #[arg(long)]
+    merged: bool,
     /// Record and print the timings of the path that builds the stable log.
     #[arg(long)]
     timings: bool,
@@ -286,6 +289,11 @@ async fn start_zslg(args: &Args, root: &Path, rig: &mut Rig) -> Vec<Node> {
             cfg.learner_quorum_poll_interval = Duration::from_millis(ms);
         }
         cfg.replica_log_live_tail_linger = Duration::from_micros(args.live_linger_us);
+        cfg.stable_log_merged = args.merged;
+        if args.merged {
+            // An adopted range is announced to subscribers in one burst.
+            cfg.stable_log_subscriber_queue_capacity = bytesize::nonzero(65_536);
+        }
         cfg.storage_max_open_files = args.log_open_files;
         let node = ReplicaNode::start(cfg)
             .boxed()
@@ -616,6 +624,12 @@ async fn main() {
         }
     }
     println!("  cpu seconds by thread: {}", cpu_by_thread());
+    if args.merged {
+        let (adopted, loaded) = zslg_stable_log::merged_counts();
+        println!(
+            "  merged stable log: {adopted} ranges adopted without loading, {loaded} chunks loaded"
+        );
+    }
     if let Some(timings) = &timings {
         timings.print();
     }

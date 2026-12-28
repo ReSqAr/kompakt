@@ -452,6 +452,7 @@ async fn leader_loop_compacts_manifest() {
     };
     let metas = [
         SnapshotMetadata {
+            digest: 0,
             start_hlc: hlc_at(0),
             end_hlc: hlc_at(10),
             start_index: LogIndex(0),
@@ -459,6 +460,7 @@ async fn leader_loop_compacts_manifest() {
             snapshot_id: SnapshotId::from_u128(1),
         },
         SnapshotMetadata {
+            digest: 0,
             start_hlc: hlc_at(20),
             end_hlc: hlc_at(30),
             start_index: LogIndex(1),

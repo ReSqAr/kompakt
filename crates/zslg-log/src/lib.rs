@@ -26,7 +26,7 @@ pub use replica::{
 };
 pub use replica_log::{Completion, ReplicaLog};
 pub use stable_archive::{ArchiveBounds, ArchiveStream, ArchiveUpperBound, StableArchiveReader};
-pub use stable_log::StableLogSnapshot;
+pub use stable_log::{Held, StableLogSnapshot};
 pub use writer::Writer;
 pub use zslg_log_types::metrics;
 pub use zslg_log_types::{
