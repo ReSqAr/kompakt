@@ -143,6 +143,27 @@ impl Replica for TcpPeerClient {
         out.err_into()
     }
 
+    fn write_into(
+        &self,
+        input: Channel<StampedWrite, crossbeam_combinators::Finite>,
+        sink: zslg_log::OutcomeSink,
+    ) -> Result<
+        Channel<Result<WriteOutcome, zslg_log::Error>, crossbeam_combinators::Infinite>,
+        (
+            Channel<StampedWrite, crossbeam_combinators::Finite>,
+            zslg_log::OutcomeSink,
+        ),
+    > {
+        match &self.target {
+            Target::Registered(node_id) => {
+                let out: Channel<Result<WriteOutcome, Error>, crossbeam_combinators::Infinite> =
+                    self.rpc_client.write_into(*node_id, input, sink);
+                Ok(out.err_into())
+            }
+            Target::Direct(_) => Err((input, sink)),
+        }
+    }
+
     fn subscribe_from(&self, from: Option<LogIndex>) -> zslg_log::ReplicaStream {
         match &self.target {
             Target::Registered(node_id) => self.rpc_client.subscribe_from(*node_id, from),

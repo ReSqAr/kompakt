@@ -201,6 +201,7 @@ impl ReplicaNodeConfig {
             write_channel_capacity: self.replica_log_write_channel_capacity,
             write_out_capacity: self.replica_log_write_out_capacity,
             max_flush_batch: self.replica_log_max_flush_batch,
+            live_tail_linger: self.replica_log_live_tail_linger,
             effective_node_id,
         }
     }

@@ -21,6 +21,9 @@ use super::error::{Stopped, TryPublishError};
 pub(super) struct State {
     pub(super) closed: Mutex<bool>,
     pub(super) published: AtomicU64,
+    /// Microseconds the thread waits, after an element ends an idle spell,
+    /// before it distributes: what arrives meanwhile goes out as one burst.
+    pub(super) linger_us: AtomicU64,
 }
 
 /// The producer side of a fan-out: the data sender and the thread's lifecycle.
@@ -36,6 +39,14 @@ pub struct Fanout<T> {
 }
 
 impl<T> Fanout<T> {
+    /// Hold the first element after an idle spell back by `linger`, so the
+    /// subscribers are woken once for a burst rather than once per element.
+    /// Zero, the default, distributes at once.
+    pub fn set_linger(&self, linger: std::time::Duration) {
+        let us = u64::try_from(linger.as_micros()).unwrap_or(u64::MAX);
+        self.state.linger_us.store(us, Ordering::Relaxed);
+    }
+
     /// Queue `item` for every matching subscriber, waiting for room.
     ///
     /// # Errors

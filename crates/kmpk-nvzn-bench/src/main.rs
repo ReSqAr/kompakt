@@ -133,6 +133,10 @@ struct Args {
     /// a cutoff, if not the default.
     #[arg(long)]
     quorum_poll_ms: Option<u64>,
+    /// zslg: microseconds each replica's live tail holds an entry to batch
+    /// what its subscribers are woken for.
+    #[arg(long, default_value_t = 0)]
+    live_linger_us: u64,
     /// zslg: SST files each node's log store keeps open; -1 for all.
     #[arg(long, allow_hyphen_values = true)]
     log_open_files: Option<i32>,
@@ -270,6 +274,7 @@ async fn start_zslg(args: &Args, root: &Path, rig: &mut Rig) -> Vec<Node> {
         if let Some(ms) = args.quorum_poll_ms {
             cfg.learner_quorum_poll_interval = Duration::from_millis(ms);
         }
+        cfg.replica_log_live_tail_linger = Duration::from_micros(args.live_linger_us);
         cfg.storage_max_open_files = args.log_open_files;
         let node = ReplicaNode::start(cfg)
             .boxed()

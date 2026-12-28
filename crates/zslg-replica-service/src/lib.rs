@@ -140,6 +140,33 @@ impl Replica for ReplicaService {
         out.err_into()
     }
 
+    fn direct_write(&self) -> Option<zslg_log::DirectWrite> {
+        let submitter = WriteSubmitter {
+            replica_log: Arc::downgrade(&self.replica_log),
+            hlc_gate: self.hlc_gate.clone(),
+            node_id: self.node_id,
+            clock: self.clock.clone(),
+            raft_state: self.raft_state.clone(),
+            reject_warn: self.reject_warn.clone(),
+            write_out_capacity: self.write_out_capacity,
+        };
+        let (cmt_tx, commits) = crossbeam_channel::bounded(self.write_out_capacity.get());
+        let tx = Arc::new(cmt_tx);
+        let raft_state = self.raft_state.clone();
+        let reject_warn = self.reject_warn.clone();
+        let node_id = self.node_id;
+        Some(zslg_log::DirectWrite {
+            submit: Box::new(move |stamped: StampedWrite| {
+                metrics::server_dispatch_wait(stamped.enqueued.elapsed());
+                submitter.submit(stamped.data, &tx)
+            }),
+            commits,
+            finish: Box::new(move |(data_id, res)| {
+                committed(&*raft_state, &reject_warn, node_id, data_id, res)
+            }),
+        })
+    }
+
     fn subscribe_from(&self, from: Option<LogIndex>) -> zslg_log::ReplicaStream {
         self.replica_log.clone().subscribe_from(from)
     }
@@ -335,48 +362,71 @@ impl WriteSubmitter {
         // branch and every in-flight write are gone, which no producer can
         // declare — so any end is an error the writer retries.
         let cmt_ch = Channel::from_infinite(cmt_rx, "replica commit outcomes");
-        let outcomes = cmt_ch.filter_map(move |(data_id, res)| match res {
-            Ok(_idx) => {
-                metrics::replica_write_request(ReplicaWriteState::Success);
-                Some(Ok(WriteOutcome::Accepted {
-                    data_id,
-                    raft_state: (*raft_state.snapshot()).clone(),
-                }))
-            }
-            Err(e) => {
-                metrics::replica_write_request(ReplicaWriteState::FailStorage);
-                if reject_warn.should_warn() {
-                    warn!(
-                        node_id = ?node_id,
-                        error = %e,
-                        "replica write rejected: storage append failed \
-                         (flush loop may be stalled)"
-                    );
-                }
-                Some(Ok(WriteOutcome::Failed { data_id, error: e }))
-            }
+        let outcomes = cmt_ch.filter_map(move |(data_id, res)| {
+            Some(Ok(committed(
+                &*raft_state,
+                &reject_warn,
+                node_id,
+                data_id,
+                res,
+            )))
         });
 
-        // Gate short-circuits inline; passes → submit (→ flush loop). Both
-        // sources (gate answers + flush-loop outcomes) are merged.
         input
-            .filter_map(move |data| match self.gate(data) {
-                Gated::Answer(outcome) => Some(Ok(*outcome)),
-                Gated::Pass(data, guard) => match self.replica_log.upgrade() {
-                    Some(replica_log) => {
-                        replica_log.submit(data, guard, tx.clone());
-                        None
-                    }
-                    None => {
-                        metrics::replica_write_request(ReplicaWriteState::FailStorage);
-                        Some(Ok(WriteOutcome::Failed {
-                            data_id: data.data_id,
-                            error: zslg_log::Error::Lifecycle(LifecycleError::Shutdown),
-                        }))
-                    }
-                },
-            })
+            .filter_map(move |data| self.submit(data, &tx).map(Ok))
             .merge(outcomes)
+    }
+
+    /// Gate one write and queue it for the flush loop. `Some` is its answer
+    /// when it was not queued.
+    fn submit(&self, data: Data, tx: &zslg_log::Completion) -> Option<WriteOutcome> {
+        match self.gate(data) {
+            Gated::Answer(outcome) => Some(*outcome),
+            Gated::Pass(data, guard) => match self.replica_log.upgrade() {
+                Some(replica_log) => {
+                    replica_log.submit(data, guard, tx.clone());
+                    None
+                }
+                None => {
+                    metrics::replica_write_request(ReplicaWriteState::FailStorage);
+                    Some(WriteOutcome::Failed {
+                        data_id: data.data_id,
+                        error: zslg_log::Error::Lifecycle(LifecycleError::Shutdown),
+                    })
+                }
+            },
+        }
+    }
+}
+
+/// The outcome to report for a write the flush loop has answered.
+fn committed(
+    raft_state: &dyn RaftStateView,
+    reject_warn: &WarnThrottle,
+    node_id: NodeId,
+    data_id: DataId,
+    res: Result<LogIndex, zslg_log::Error>,
+) -> WriteOutcome {
+    match res {
+        Ok(_idx) => {
+            metrics::replica_write_request(ReplicaWriteState::Success);
+            WriteOutcome::Accepted {
+                data_id,
+                raft_state: (*raft_state.snapshot()).clone(),
+            }
+        }
+        Err(e) => {
+            metrics::replica_write_request(ReplicaWriteState::FailStorage);
+            if reject_warn.should_warn() {
+                warn!(
+                    node_id = ?node_id,
+                    error = %e,
+                    "replica write rejected: storage append failed \
+                     (flush loop may be stalled)"
+                );
+            }
+            WriteOutcome::Failed { data_id, error: e }
+        }
     }
 }
 

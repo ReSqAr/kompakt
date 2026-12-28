@@ -36,6 +36,7 @@ pub(crate) fn open_write(
     target: Target,
     input: Channel<StampedWrite, Finite>,
     cap: usize,
+    on_outcome: Option<zslg_log::OutcomeSink>,
 ) -> Channel<Result<WriteOutcome, Error>, Infinite> {
     // cap ≥ the in-flight window (the writer's permit pool), so the reader's outcome
     // sends never fill.
@@ -82,7 +83,7 @@ pub(crate) fn open_write(
             writer_loop(input, blk_sink);
             let _ = closer.shutdown(std::net::Shutdown::Both);
         });
-        tokio::task::spawn_blocking(move || reader_loop(blk_stream, out_tx));
+        tokio::task::spawn_blocking(move || reader_loop(blk_stream, out_tx, on_outcome));
     })
 }
 
@@ -122,13 +123,53 @@ fn write_req(data: Data) -> RpcRequest {
 
 /// Blocking reader loop: decode responses (with the per-frame HLC-drift verdict) and
 /// resolve each into `out`. Ends on decode error / EOF, or when the consumer drops.
-fn reader_loop(mut stream: TcpFrameStream, out: Feed<Result<WriteOutcome, Error>, Infinite>) {
+fn reader_loop(
+    mut stream: TcpFrameStream,
+    out: Feed<Result<WriteOutcome, Error>, Infinite>,
+    mut sink: Option<zslg_log::OutcomeSink>,
+) {
     // The drift verdict lets a skewed frame fail as its own write instead of tearing
     // the connection down.
     while let Some(Ok((resp, drift))) = stream.next_frame_raw_blocking::<WriteStreamResponse>() {
-        if resolve_response(&out, resp, drift).is_err() {
-            return; // consumer dropped the output
+        match &mut sink {
+            // With a sink the outcome is handled here, on this thread; `out`
+            // is held only so that dropping it reports the connection's end.
+            Some(sink) => {
+                if !sink(to_outcome(resp, drift)) {
+                    return;
+                }
+            }
+            None => {
+                if resolve_response(&out, resp, drift).is_err() {
+                    return; // consumer dropped the output
+                }
+            }
         }
+    }
+}
+
+fn to_outcome(resp: WriteStreamResponse, drift: Option<zslg_net_wire::Error>) -> WriteOutcome {
+    let WriteStreamResponse { data_id, outcome } = resp;
+    if let Some(drift_err) = drift {
+        return WriteOutcome::Failed {
+            data_id,
+            error: Error::from(drift_err).into(),
+        };
+    }
+    match outcome {
+        WireWriteOutcome::Accepted { raft_state } => WriteOutcome::Accepted {
+            data_id,
+            raft_state,
+        },
+        WireWriteOutcome::Rejected { error, raft_state } => WriteOutcome::Rejected {
+            data_id,
+            error: Error::from(error).into(),
+            raft_state,
+        },
+        WireWriteOutcome::Failed { error } => WriteOutcome::Failed {
+            data_id,
+            error: Error::from(error).into(),
+        },
     }
 }
 
@@ -140,29 +181,7 @@ fn resolve_response(
     resp: WriteStreamResponse,
     drift: Option<zslg_net_wire::Error>,
 ) -> Result<(), ()> {
-    let WriteStreamResponse { data_id, outcome } = resp;
-    let write_outcome = if let Some(drift_err) = drift {
-        WriteOutcome::Failed {
-            data_id,
-            error: Error::from(drift_err).into(),
-        }
-    } else {
-        match outcome {
-            WireWriteOutcome::Accepted { raft_state } => WriteOutcome::Accepted {
-                data_id,
-                raft_state,
-            },
-            WireWriteOutcome::Rejected { error, raft_state } => WriteOutcome::Rejected {
-                data_id,
-                error: Error::from(error).into(),
-                raft_state,
-            },
-            WireWriteOutcome::Failed { error } => WriteOutcome::Failed {
-                data_id,
-                error: Error::from(error).into(),
-            },
-        }
-    };
+    let write_outcome = to_outcome(resp, drift);
     // `try_send`: cap ≥ the in-flight window, so a Full would mean the consumer has
     // stalled a full window deep (dead connection) — never block the reactor.
     match out.try_send(Ok(write_outcome)) {

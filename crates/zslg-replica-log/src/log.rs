@@ -141,6 +141,7 @@ impl ReplicaLogStore {
             config.max_flush_batch.get(),
         )
         .await
+        .inspect(|store| store.live.set_linger(config.live_tail_linger))
     }
 
     /// As [`Self::open`], with the two queue sizes supplied rather than taken

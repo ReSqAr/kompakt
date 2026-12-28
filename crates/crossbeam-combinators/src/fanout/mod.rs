@@ -108,6 +108,7 @@ where
     let state = Arc::new(State {
         closed: Mutex::new(false),
         published: AtomicU64::new(0),
+        linger_us: AtomicU64::new(0),
     });
     let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(0);
     let join = spawn(

@@ -147,3 +147,30 @@ fn a_subscriber_never_sees_what_was_published_before_it_subscribed() {
         "a subscriber was handed elements published before it subscribed"
     );
 }
+
+#[test]
+fn a_linger_holds_the_first_element_back_and_loses_none() {
+    let (fanout, registry) = broadcast("test", config(64, 4, 64), OverflowPolicy::Shed);
+    fanout.set_linger(std::time::Duration::from_millis(50));
+    let mut sub = registry.subscribe().unwrap();
+    // Let the thread take the registration and go idle: only an element that
+    // ends an idle spell is held back.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    let t0 = std::time::Instant::now();
+    for n in 0..32u32 {
+        fanout.publish(n).unwrap();
+    }
+    assert_eq!(sub.recv().unwrap(), 0);
+    assert!(
+        t0.elapsed() >= std::time::Duration::from_millis(50),
+        "the first element after an idle spell waits out the linger"
+    );
+    // Everything published meanwhile follows in order, without another wait
+    // per element: 31 more lingers would take over a second and a half.
+    for n in 1..32u32 {
+        assert_eq!(sub.recv().unwrap(), n);
+    }
+    assert!(t0.elapsed() < std::time::Duration::from_millis(1000));
+    fanout.shutdown();
+}

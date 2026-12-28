@@ -223,63 +223,34 @@ fn run_replica(
         let input = prime_stamped.merge(ids_stamped);
 
         metrics::writer_replica_reopen();
-        let mut outcomes = this
-            .streams
-            .router()
-            .remote(node)
-            .write(input.into_finite())
-            .until(&stopped);
+        // Each outcome is handled where it is decoded when the replica offers
+        // that (a peer: its connection's reader thread), and here otherwise.
+        let progress = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink: zslg_log::OutcomeSink = {
+            let weak = weak.clone();
+            let progress = progress.clone();
+            Box::new(move |outcome| handle_outcome(&weak, node, &outcome, &progress))
+        };
+        let remote = this.streams.router().remote(node);
         drop(this);
-
-        while let Ok(Ok(outcome)) = outcomes.recv() {
-            let Some(this) = weak.upgrade() else {
-                return;
-            };
-            let data_id = outcome.data_id();
-
-            zslg_quorum_read::metrics::write_fanout_response(fanout_state(&outcome));
-            if let Some(elapsed) = this.pending.elapsed_since_enqueued(&data_id) {
-                metrics::replica_write_rpc(node, rpc_outcome(&outcome), elapsed);
+        match remote.write_into(input.into_finite(), sink) {
+            Ok(ended) => {
+                // Nothing but the connection's end arrives here.
+                let mut ended = ended.until(&stopped);
+                while let Ok(Ok(_)) = ended.recv() {}
             }
-
-            match &outcome {
-                WriteOutcome::Accepted { raft_state, .. }
-                | WriteOutcome::Rejected { raft_state, .. } => {
-                    this.streams.tracker().integrate(raft_state);
+            Err((input, mut sink)) => {
+                let mut outcomes = remote.write(input).until(&stopped);
+                while let Ok(Ok(outcome)) = outcomes.recv() {
+                    if !sink(outcome) {
+                        break;
+                    }
                 }
-                _ => {}
             }
-            this.streams.reconcile_if_newer(weak.clone());
-
-            let dead_instance = matches!(
-                &outcome,
-                WriteOutcome::Failed {
-                    error: zslg_log::Error::Lifecycle(
-                        zslg_lifecycle_types::LifecycleError::Shutdown
-                    ),
-                    ..
-                }
-            );
-            if !dead_instance {
-                backoff = REOPEN_BACKOFF;
-            }
-            match &outcome {
-                WriteOutcome::Accepted { .. } => this.pending.ack(data_id, node),
-                _ => this.pending.neg(data_id, node),
-            }
-
-            // A replica that answers `Shutdown` is a service instance that has
-            // been dropped while this connection to it stayed open (a killed or
-            // relaunched node: the relaunch binds the same address, but an
-            // established stream keeps talking to the dead instance). It will
-            // answer every further write the same way and never ends the stream
-            // itself, so without reconnecting here the writer would be refused
-            // by that node for good and, with two such nodes, never reach quorum.
-            // Leaving the loop drops the connection; the code below resends
-            // from `pending` on a fresh one.
-            if dead_instance {
-                break;
-            }
+        }
+        drop(remote);
+        if progress.swap(false, Ordering::Relaxed) {
+            backoff = REOPEN_BACKOFF;
         }
 
         let Some(this) = weak.upgrade() else {
@@ -296,6 +267,51 @@ fn run_replica(
         std::thread::sleep(backoff_kit::jitter(backoff));
         backoff = backoff.saturating_mul(2).min(MAX_REOPEN_BACKOFF);
     }
+}
+
+/// Apply one outcome from `node`. `false`: the replica instance behind the
+/// connection is gone (or the coordinator is), stop reading from it.
+fn handle_outcome(
+    weak: &Weak<Coordinator>,
+    node: NodeId,
+    outcome: &WriteOutcome,
+    progress: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let Some(this) = weak.upgrade() else {
+        return false;
+    };
+    let data_id = outcome.data_id();
+
+    zslg_quorum_read::metrics::write_fanout_response(fanout_state(outcome));
+    if let Some(elapsed) = this.pending.elapsed_since_enqueued(&data_id) {
+        metrics::replica_write_rpc(node, rpc_outcome(outcome), elapsed);
+    }
+
+    match outcome {
+        WriteOutcome::Accepted { raft_state, .. } | WriteOutcome::Rejected { raft_state, .. } => {
+            this.streams.tracker().integrate(raft_state);
+        }
+        _ => {}
+    }
+    this.streams.reconcile_if_newer(weak.clone());
+
+    // A replica that reports its own shutdown is a dead instance: the writes
+    // it holds are failed below and the connection is reopened with backoff.
+    let dead_instance = matches!(
+        outcome,
+        WriteOutcome::Failed {
+            error: zslg_log::Error::Lifecycle(zslg_lifecycle_types::LifecycleError::Shutdown),
+            ..
+        }
+    );
+    if !dead_instance {
+        progress.store(true, Ordering::Relaxed);
+    }
+    match outcome {
+        WriteOutcome::Accepted { .. } => this.pending.ack(data_id, node),
+        _ => this.pending.neg(data_id, node),
+    }
+    !dead_instance
 }
 
 struct PendingWrites {

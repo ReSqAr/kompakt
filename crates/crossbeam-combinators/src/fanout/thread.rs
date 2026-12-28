@@ -55,6 +55,7 @@ pub(super) fn run<K, T, F>(
 
     'fanout: loop {
         // Phase 1: one element, a registration, or shutdown.
+        let was_idle = data_rx.is_empty();
         let mut sel = Select::new_biased();
         let shutdown_op = sel.recv(&shutdown_rx);
         let register_op = register_open.then(|| sel.recv(&register_rx));
@@ -77,6 +78,12 @@ pub(super) fn run<K, T, F>(
             Ok(numbered) => numbered,
             Err(_) => break 'fanout,
         };
+        if was_idle {
+            let linger = state.linger_us.load(std::sync::atomic::Ordering::Relaxed);
+            if linger > 0 {
+                thread::sleep(std::time::Duration::from_micros(linger));
+            }
+        }
 
         // Phase 2: the current element's recipient set is fixed.
         let key = route(&element);
