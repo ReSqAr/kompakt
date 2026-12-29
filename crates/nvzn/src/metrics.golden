@@ -1,7 +1,7 @@
 nvzn_fold_batch_bytes	Histogram	Some(Bytes)	Bytes a committed batch staged (rows and index entries, estimated). At `fold_commit` (4 MiB unless configured) a burst folds in several commits.
 nvzn_fold_batch_entries	Histogram	Some(Count)	Log entries per committed batch.
 nvzn_fold_batch_seconds	Histogram	Some(Seconds)	Time to fold and commit one batch: decode, project, and commit.
-nvzn_fold_batches_total	Counter	None	Batches committed by the fold loop. One batch is one store transaction covering whole log entries until it holds `fold_commit` bytes of writes.
+nvzn_fold_batches_total	Counter	None	Batches committed by the fold loop. One batch is one store transaction covering whole log entries until it holds `fold_commit` bytes of writes or the entries that were ready are folded.
 nvzn_fold_entries_total	Counter	None	Log entries seen by the fold loop, by what became of them. Deliberately unlabelled by tenant: `foreign_tenant` counts entries for tenants this dispatcher does not host, whose ids are unbounded on a shared log.
 nvzn_fold_stopped_total	Counter	None	Fold-loop exits by reason. `poison_entry` and `non_monotone_data_id` are permanent: the entry stays in the log, so a restart fails identically and the read model is frozen until an operator acts.
 nvzn_fold_watermark_advanced_timestamp_seconds	Gauge	Some(Seconds)	Unix-epoch seconds of the last fold-watermark advance. THE staleness alert, evaluated as `time() - nvzn_fold_watermark_advanced_timestamp_seconds`: a lag gauge goes stale exactly when the dispatcher dies, this keeps climbing.

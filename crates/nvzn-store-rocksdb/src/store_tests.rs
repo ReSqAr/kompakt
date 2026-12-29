@@ -475,3 +475,42 @@ fn rocksdb(dir: &std::path::Path) -> ArcStore {
     config.flush_interval = std::time::Duration::from_secs(60);
     Arc::new(crate::RocksDBStore::new(&config).expect("open rocksdb"))
 }
+
+/// Many rows read at once are the rows read one by one: in the order asked,
+/// sorted or not, asked twice, missing, in a memtable or in a file, and as of
+/// the transaction's snapshot.
+#[test]
+fn many_rows_at_once_are_the_same_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = rocksdb(dir.path());
+    let row = |n: u128, v: u8| (n, Bytes::from(vec![v; 200]));
+    let write = |rows: Vec<(u128, Bytes)>| {
+        let mut txn = store.write().unwrap();
+        for (n, row) in rows {
+            txn.set_raw(tenant_id(), PTID, ProjectionId::from_u128(n), Some(row))
+                .unwrap();
+        }
+        txn.commit(Watermark::default()).unwrap();
+    };
+    write((0..500).map(|n| row(n * 2, 1)).collect());
+    store.flush().unwrap();
+    write((100..200).map(|n| row(n * 2, 2)).collect());
+
+    let txn = store.read().unwrap();
+    write((0..500).map(|n| row(n, 3)).collect());
+
+    let key = |n: u128| (tenant_id(), PTID, ProjectionId::from_u128(n));
+    let sorted: Vec<_> = (0..1200).map(key).collect();
+    let shuffled: Vec<_> = (0..1200).map(|n| key(n * 7919 % 1100)).collect();
+    for keys in [sorted, shuffled, Vec::new()] {
+        let one_by_one: Vec<_> = keys
+            .iter()
+            .map(|&(tenant_id, ptid, pid)| txn.get_raw(tenant_id, ptid, pid).unwrap())
+            .collect();
+        assert_eq!(txn.get_many_raw(&keys).unwrap(), one_by_one);
+    }
+    assert_eq!(
+        txn.get_many_raw(&[key(1), key(0), key(200)]).unwrap(),
+        [None, Some(row(0, 1).1), Some(row(200, 2).1)]
+    );
+}

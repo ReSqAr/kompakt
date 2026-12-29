@@ -23,12 +23,17 @@
 //! exactly the applied prefix and a restart resumes above it. Subscribers are
 //! sent refs only after the commit, so every ref they get is readable.
 //!
+//! What is ready is taken off the log in bursts of up to [`BURST`] entries, and
+//! the rows a burst reads are fetched in one read before it is folded
+//! ([`crate::ahead`]). A commit ends with its burst at the latest.
+//!
 //! Every exit is a [`FoldStop`] returned to [`run`], which records it in one
 //! place: the metric, the reader-visible [`FoldState`] and the subscribers'
 //! cancel are the same fact, and they are wrong the moment they can disagree.
 //! The fold holds the store weakly, so dropping the dispatcher's store ends it.
 
 use super::{InnerHandler, Subscribers};
+use crate::ahead::RowsAhead;
 use crate::metrics::{self, EntryOutcome};
 use bytes::Bytes;
 use crossbeam_combinators::{AbortReason, Channel, Infinite};
@@ -38,7 +43,7 @@ use nvzn_types::APP_ID_LEN;
 use nvzn_types::FoldState;
 use nvzn_types::StopReason;
 use nvzn_types::{Error, TenantId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Weak;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -60,7 +65,16 @@ pub(super) struct FoldInputs {
     /// it): [`WriteTransactionImpl::staged_bytes`] against
     /// [`StoreConfig::fold_commit`](crate::StoreConfig::fold_commit).
     pub(super) fold_commit: usize,
+    /// Taken off the log, not yet folded.
+    pub(super) pending: VecDeque<LogItem>,
+    pub(super) ahead: RowsAhead,
 }
+
+/// Entries taken off the log at once, at most.
+const BURST: usize = 512;
+/// The burst from which its rows are fetched ahead: running every entry twice
+/// pays for itself by the reads it joins, and a small burst joins few.
+const WORTH_FETCHING_AHEAD: usize = 32;
 
 /// Why the fold ended, and the error [`run`] returns for it, if any.
 pub(super) struct FoldStop {
@@ -137,19 +151,24 @@ impl FoldInputs {
             info!("dispatcher cancelled; fold loop stopping");
             return Err(FoldStop::clean(StopReason::Cancelled));
         }
-        let Ok(first) = ch.recv() else {
-            return Err(ended(ch.end_reason()));
-        };
-        self.fold_batch(first, ch)
+        let new_burst = self.pending.is_empty();
+        if new_burst {
+            let Ok(first) = ch.recv() else {
+                return Err(ended(ch.end_reason()));
+            };
+            self.pending.push_back(first);
+            while self.pending.len() < BURST
+                && let Some(item) = ch.try_recv()
+            {
+                self.pending.push_back(item);
+            }
+        }
+        self.fold_batch(new_burst)
     }
 
-    /// `first`, then whatever is ready without waiting, in one commit, until
-    /// the commit holds `fold_commit` bytes.
-    fn fold_batch(
-        &mut self,
-        first: LogItem,
-        ch: &mut Channel<LogItem, Infinite>,
-    ) -> Result<(), FoldStop> {
+    /// What is pending, in one commit, until the commit holds `fold_commit`
+    /// bytes.
+    fn fold_batch(&mut self, new_burst: bool) -> Result<(), FoldStop> {
         let Some(store) = self.store.upgrade() else {
             info!("dispatcher store dropped; fold loop stopping");
             return Err(FoldStop::clean(StopReason::StoreDropped));
@@ -164,8 +183,13 @@ impl FoldInputs {
             .watermark()
             .map_err(FoldStop::on(StopReason::StoreError))?;
 
-        let mut next = Some(first);
-        while let Some(item) = next.take() {
+        if new_burst {
+            self.fetch_ahead(&*store, &*txn.read_txn)
+                .map_err(FoldStop::on(StopReason::StoreError))?;
+        }
+        txn.read_txn = self.ahead.over(txn.read_txn);
+
+        while let Some(item) = self.pending.pop_front() {
             entries = entries.saturating_add(1);
             match item.map_err(FoldStop::on(StopReason::Upstream))? {
                 StableLogEvent::Appended { index, data } => {
@@ -176,16 +200,18 @@ impl FoldInputs {
                     watermark.hlc = watermark.hlc.max(Some(hlc));
                 }
             }
-            if txn.staged_bytes() < self.fold_commit {
-                next = ch.try_recv();
+            if txn.staged_bytes() >= self.fold_commit {
+                break;
             }
         }
 
         let bytes = txn.staged_bytes();
         let written = txn.written();
+        let changed = self.ahead.changed_by(&txn);
         let Watermark { index, hlc, .. } = watermark;
         txn.commit(watermark)
             .map_err(FoldStop::on(StopReason::StoreError))?;
+        self.ahead.committed(changed);
         self.subscribers.publish(&written);
 
         metrics::fold_batch(entries, bytes, started.elapsed());
@@ -195,6 +221,34 @@ impl FoldInputs {
             let _ = self.watermark.send(Some(hlc));
         }
         Ok(())
+    }
+
+    /// Have the rows `pending` reads at hand, from `committed`.
+    fn fetch_ahead(
+        &mut self,
+        store: &dyn Store,
+        committed: &dyn ReadTransaction,
+    ) -> Result<(), Error> {
+        if self.pending.len() < WORTH_FETCHING_AHEAD {
+            self.ahead.clear();
+            return Ok(());
+        }
+        let mut blobs = self.pending.iter().filter_map(|item| match item {
+            Ok(StableLogEvent::Appended { data, .. }) => Some(&data.blob),
+            _ => None,
+        });
+        let handlers = &self.handlers;
+        self.ahead.fetch(store, committed, |probe| {
+            let Some(blob) = blobs.next() else {
+                return false;
+            };
+            if let Ok((tenant_id, Some(handler), payload)) = route(handlers, blob) {
+                // Whatever is wrong with the entry, the fold will find it too,
+                // and in its turn.
+                let _ = handler(tenant_id, probe, payload);
+            }
+            true
+        })
     }
 
     fn fold_appended(
@@ -257,21 +311,31 @@ fn ended(reason: AbortReason) -> FoldStop {
     }
 }
 
+/// Whose entry `payload` is, what folds it (`None` for a tenant this
+/// dispatcher does not host), and what is left to fold.
+fn route<'a>(
+    handlers: &'a BTreeMap<TenantId, InnerHandler>,
+    payload: &'a [u8],
+) -> Result<(TenantId, Option<&'a InnerHandler>, &'a [u8]), Error> {
+    let Some((tenant_id, rest)) = payload.split_first_chunk() else {
+        return Err(Error::PayloadTooShort(payload.len(), APP_ID_LEN));
+    };
+    let tenant_id = TenantId::from_slice(*tenant_id);
+    Ok((tenant_id, handlers.get(&tenant_id), rest))
+}
+
 fn apply(
     handlers: &BTreeMap<TenantId, InnerHandler>,
     txn: &mut WriteTransactionImpl,
     payload: Bytes,
 ) -> Result<(), Error> {
-    let Some((tenant_id, payload)) = payload.split_first_chunk() else {
+    let (tenant_id, handler, payload) = route(handlers, &payload).inspect_err(|_| {
         error!(
             len = payload.len(),
             "log entry is too short to carry an tenant ID; a non-nvzn writer shares this log"
         );
-        return Err(Error::PayloadTooShort(payload.len(), APP_ID_LEN));
-    };
-
-    let tenant_id = TenantId::from_slice(*tenant_id);
-    let Some(handler) = handlers.get(&tenant_id) else {
+    })?;
+    let Some(handler) = handler else {
         trace!(
             tenant_id = tenant_id.as_u128(),
             "no handler registered; skipping"

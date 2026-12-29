@@ -36,6 +36,7 @@ pub struct WriteTransactionImpl<'a> {
     pub overlay_index: OverlayIndex,
     /// [`Self::staged_bytes`].
     staged: usize,
+    probe: bool,
 }
 
 impl<'a> WriteTransactionImpl<'a> {
@@ -46,6 +47,16 @@ impl<'a> WriteTransactionImpl<'a> {
             overlay_store: Default::default(),
             overlay_index: Default::default(),
             staged: 0,
+            probe: false,
+        }
+    }
+
+    /// A transaction for [`is_probe`](WriteTransaction::is_probe): `reads`
+    /// notes the rows it is asked for and refuses to answer.
+    pub fn probe(reads: ArcReadTransaction<'a>, store: &'a dyn Store) -> Self {
+        Self {
+            probe: true,
+            ..Self::new(reads, store)
         }
     }
 
@@ -167,6 +178,10 @@ impl<'a> ReadTransaction for WriteTransactionImpl<'a> {
 }
 
 impl<'a> WriteTransaction for WriteTransactionImpl<'a> {
+    fn is_probe(&self) -> bool {
+        self.probe
+    }
+
     fn set_raw(
         &mut self,
         tenant_id: TenantId,

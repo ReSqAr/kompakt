@@ -40,7 +40,11 @@ pub fn fold_event<Ev: 'static>(
 ) -> Result<(), Error> {
     let mut steps = Vec::new();
     for projector in projectors.values() {
-        steps.extend(projector.plan(tenant, event, txn)?);
+        match projector.plan(tenant, event, txn) {
+            Ok(step) => steps.extend(step),
+            Err(_) if txn.is_probe() => {}
+            Err(e) => return Err(e),
+        }
     }
     for step in steps {
         step(txn)?;
@@ -86,7 +90,10 @@ where
         let writes = P::next(&subevent, &View::new(tenant.id(), txn))?;
         Ok(Some(Box::new(move |txn: &mut Txn| {
             for write in writes {
-                self.apply(tenant, write, txn)?;
+                match self.apply(tenant, write, txn) {
+                    Err(_) if txn.is_probe() => {}
+                    applied => applied?,
+                }
             }
             Ok(())
         })))
