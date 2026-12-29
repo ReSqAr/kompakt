@@ -13,7 +13,7 @@ mod common;
 pub(crate) use common::{
     Cluster, ClusterConfig, CutoffObserver, NodePlacement, assert_cluster_invariants,
     assert_cluster_invariants_with_acks, assert_durability_chain_on, default_fast_config,
-    init_logging, nid, reserve_port, wait_until_sync,
+    init_logging, nid, reserve_port, wait_until_sync, write_until_in_unstable_tail,
 };
 
 mod cluster_bringup;
