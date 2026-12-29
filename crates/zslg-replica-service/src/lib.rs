@@ -297,7 +297,7 @@ impl WriteSubmitter {
                     node_id: self.node_id,
                 }))
                 .into(),
-                raft_state: (*state).clone(),
+                raft_state: Arc::clone(&state),
             }));
         }
 
@@ -330,7 +330,7 @@ impl WriteSubmitter {
                 return Gated::Answer(Box::new(WriteOutcome::Rejected {
                     data_id,
                     error: Error::Clock(ClockError::HlcCutoff(e)).into(),
-                    raft_state: (*state).clone(),
+                    raft_state: Arc::clone(&state),
                 }));
             }
         };
@@ -412,7 +412,7 @@ fn committed(
             metrics::replica_write_request(ReplicaWriteState::Success);
             WriteOutcome::Accepted {
                 data_id,
-                raft_state: (*raft_state.snapshot()).clone(),
+                raft_state: raft_state.snapshot(),
             }
         }
         Err(e) => {
