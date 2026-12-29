@@ -212,6 +212,7 @@ fn direct_writer_loop(
     answers: &crossbeam_channel::Receiver<zslg_log::WriteOutcome>,
     mut finish: Box<dyn FnMut(zslg_log::Commit) -> zslg_log::WriteOutcome + Send>,
 ) {
+    let mut last_state = None;
     let never_commit = crossbeam_channel::never();
     let never_answer = crossbeam_channel::never();
     let (mut commits_open, mut answers_open) = (true, true);
@@ -229,7 +230,10 @@ fn direct_writer_loop(
             },
         };
         let Some(first) = first else { continue };
-        if sink.feed_blocking(outcome_to_response(first)).is_err() {
+        if sink
+            .feed_blocking(outcome_to_response(first, &mut last_state))
+            .is_err()
+        {
             return;
         }
         let mut fed = 1;
@@ -241,7 +245,10 @@ fn direct_writer_loop(
                     Err(_) => break,
                 },
             };
-            if sink.feed_blocking(outcome_to_response(next)).is_err() {
+            if sink
+                .feed_blocking(outcome_to_response(next, &mut last_state))
+                .is_err()
+            {
                 return;
             }
             fed += 1;
@@ -261,6 +268,7 @@ fn writer_loop(
     mut sink: TcpFrameSink,
     mut outcomes: Channel<Result<zslg_log::WriteOutcome, Error>, crossbeam_combinators::Infinite>,
 ) {
+    let mut last_state = None;
     loop {
         let batch = match outcomes.ready_batch(MAX_BATCH) {
             Ok(batch) => batch,
@@ -276,7 +284,10 @@ fn writer_loop(
                 Ok(outcome) => outcome,
                 Err(_) => return,
             };
-            if sink.feed_blocking(outcome_to_response(outcome)).is_err() {
+            if sink
+                .feed_blocking(outcome_to_response(outcome, &mut last_state))
+                .is_err()
+            {
                 return;
             }
         }
@@ -287,27 +298,45 @@ fn writer_loop(
 }
 
 /// Map a replica [`WriteOutcome`](zslg_log::WriteOutcome) onto its wire
-/// `WriteStreamResponse` (1:1).
-fn outcome_to_response(outcome: zslg_log::WriteOutcome) -> WriteStreamResponse {
+/// `WriteStreamResponse`. `last` is the Raft state this stream last carried:
+/// an accepted write with that very state says so instead of carrying it again.
+fn outcome_to_response(
+    outcome: zslg_log::WriteOutcome,
+    last: &mut Option<Arc<zslg_consensus::RaftState>>,
+) -> WriteStreamResponse {
     match outcome {
         zslg_log::WriteOutcome::Accepted {
             data_id,
             raft_state,
-        } => WriteStreamResponse {
-            data_id,
-            outcome: WriteOutcome::Accepted { raft_state },
-        },
+        } => {
+            let same = last
+                .as_ref()
+                .is_some_and(|last| Arc::ptr_eq(last, &raft_state));
+            let outcome = if same {
+                WriteOutcome::AcceptedStateUnchanged
+            } else {
+                WriteOutcome::Accepted {
+                    raft_state: (*raft_state).clone(),
+                }
+            };
+            *last = Some(raft_state);
+            WriteStreamResponse { data_id, outcome }
+        }
         zslg_log::WriteOutcome::Rejected {
             data_id,
             error,
             raft_state,
-        } => WriteStreamResponse {
-            data_id,
-            outcome: WriteOutcome::Rejected {
-                error: zslg_net_wire::Error::from(Error::from(error)),
-                raft_state,
-            },
-        },
+        } => {
+            let carried = (*raft_state).clone();
+            *last = Some(raft_state);
+            WriteStreamResponse {
+                data_id,
+                outcome: WriteOutcome::Rejected {
+                    error: zslg_net_wire::Error::from(Error::from(error)),
+                    raft_state: carried,
+                },
+            }
+        }
         zslg_log::WriteOutcome::Failed { data_id, error } => WriteStreamResponse {
             data_id,
             outcome: WriteOutcome::Failed {
@@ -396,5 +425,82 @@ fn subscribe_writer_loop(mut sink: TcpFrameSink, mut items: zslg_log::ReplicaStr
         if sink.flush_blocking().is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test code"
+)]
+mod tests {
+    use super::*;
+    use zslg_consensus::RaftState;
+    use zslg_log::DataId;
+
+    fn accepted(state: &Arc<RaftState>) -> zslg_log::WriteOutcome {
+        zslg_log::WriteOutcome::Accepted {
+            data_id: DataId([1; 32]),
+            raft_state: Arc::clone(state),
+        }
+    }
+
+    fn carried(response: WriteStreamResponse) -> Option<u64> {
+        match response.outcome {
+            WriteOutcome::Accepted { raft_state } => Some(raft_state.raft_term),
+            WriteOutcome::AcceptedStateUnchanged => None,
+            other => panic!("expected an accepted write, got {other:?}"),
+        }
+    }
+
+    /// A stream carries the Raft state with the first ack and again only
+    /// when it is another state: it is the same for every write in between.
+    #[test]
+    fn an_ack_carries_the_raft_state_only_when_it_changed() {
+        let term = |raft_term| {
+            Arc::new(RaftState {
+                raft_term,
+                ..RaftState::empty()
+            })
+        };
+        let (one, two) = (term(1), term(2));
+        let mut last = None;
+        assert_eq!(
+            carried(outcome_to_response(accepted(&one), &mut last)),
+            Some(1)
+        );
+        assert_eq!(
+            carried(outcome_to_response(accepted(&one), &mut last)),
+            None
+        );
+        assert_eq!(
+            carried(outcome_to_response(accepted(&two), &mut last)),
+            Some(2)
+        );
+        assert_eq!(
+            carried(outcome_to_response(accepted(&two), &mut last)),
+            None
+        );
+
+        // A rejection carries its state in full, and that is then the last.
+        let rejected = zslg_log::WriteOutcome::Rejected {
+            data_id: DataId([2; 32]),
+            error: zslg_log::Error::Log(zslg_log::LogError::Codec("refused".into())),
+            raft_state: Arc::clone(&one),
+        };
+        assert!(matches!(
+            outcome_to_response(rejected, &mut last).outcome,
+            WriteOutcome::Rejected { raft_state, .. } if raft_state.raft_term == 1
+        ));
+        assert_eq!(
+            carried(outcome_to_response(accepted(&one), &mut last)),
+            None
+        );
+        assert_eq!(
+            carried(outcome_to_response(accepted(&two), &mut last)),
+            Some(2)
+        );
     }
 }

@@ -176,6 +176,11 @@ pub enum WriteOutcome {
     /// — rare, since `fetch_status` is a local call. The fan-out treats it as
     /// unreachable and takes the fresh generation from another replica.
     Failed { error: crate::Error },
+    /// [`Accepted`](Self::Accepted), and the Raft state is the one this stream
+    /// last carried, in either of the outcomes that have one. The state
+    /// changes a few times a second and writes come by the thousand, so this
+    /// is nearly every answer.
+    AcceptedStateUnchanged,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

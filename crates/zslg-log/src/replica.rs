@@ -81,17 +81,18 @@ impl StampedWrite {
 /// server maps between them without a decision of its own.
 #[derive(Debug)]
 pub enum WriteOutcome {
-    /// Durably committed. Carries the post-commit `RaftState`.
+    /// Durably committed. Carries the post-commit `RaftState`: shared, since
+    /// it is the same for every write until the state changes.
     Accepted {
         data_id: DataId,
-        raft_state: RaftState,
+        raft_state: std::sync::Arc<RaftState>,
     },
     /// Rejected before append (not-a-replica, HLC cutoff). Carries the current
     /// `RaftState` for the writer's generation tracking.
     Rejected {
         data_id: DataId,
         error: Error,
-        raft_state: RaftState,
+        raft_state: std::sync::Arc<RaftState>,
     },
     /// Failed at storage (append/fsync) — no usable `RaftState`.
     Failed { data_id: DataId, error: Error },

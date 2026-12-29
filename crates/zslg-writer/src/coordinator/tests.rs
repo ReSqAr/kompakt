@@ -80,12 +80,12 @@ impl Replica for FakeReplica {
                     let outcome = match &resp {
                         Resp::Ack(s) => WriteOutcome::Accepted {
                             data_id,
-                            raft_state: s.clone(),
+                            raft_state: s.clone().into(),
                         },
                         Resp::Reject(s) => WriteOutcome::Rejected {
                             data_id,
                             error: Error::Net(NetError::Rpc("rejected".into())).into(),
-                            raft_state: s.clone(),
+                            raft_state: s.clone().into(),
                         },
                         Resp::Down => WriteOutcome::Failed {
                             data_id,

@@ -10,7 +10,9 @@
 //! Responses are keyed by `DataId` on the wire (already unique — 64 random bits +
 //! HLC), so the server may reply in any order.
 
+use std::sync::Arc;
 use std::sync::Weak;
+use zslg_consensus::RaftState;
 use zslg_lifecycle_types::LifecycleError;
 
 use crate::Error;
@@ -130,17 +132,18 @@ fn reader_loop(
 ) {
     // The drift verdict lets a skewed frame fail as its own write instead of tearing
     // the connection down.
+    let mut last_state = None;
     while let Some(Ok((resp, drift))) = stream.next_frame_raw_blocking::<WriteStreamResponse>() {
         match &mut sink {
             // With a sink the outcome is handled here, on this thread; `out`
             // is held only so that dropping it reports the connection's end.
             Some(sink) => {
-                if !sink(to_outcome(resp, drift)) {
+                if !sink(to_outcome(resp, drift, &mut last_state)) {
                     return;
                 }
             }
             None => {
-                if resolve_response(&out, resp, drift).is_err() {
+                if resolve_response(&out, resp, drift, &mut last_state).is_err() {
                     return; // consumer dropped the output
                 }
             }
@@ -148,28 +151,55 @@ fn reader_loop(
     }
 }
 
-fn to_outcome(resp: WriteStreamResponse, drift: Option<zslg_net_wire::Error>) -> WriteOutcome {
+fn to_outcome(
+    resp: WriteStreamResponse,
+    drift: Option<zslg_net_wire::Error>,
+    last: &mut Option<Arc<RaftState>>,
+) -> WriteOutcome {
     let WriteStreamResponse { data_id, outcome } = resp;
-    if let Some(drift_err) = drift {
-        return WriteOutcome::Failed {
-            data_id,
-            error: Error::from(drift_err).into(),
-        };
-    }
-    match outcome {
-        WireWriteOutcome::Accepted { raft_state } => WriteOutcome::Accepted {
-            data_id,
-            raft_state,
+    // The state a frame carries is the stream's from then on, whatever
+    // becomes of the frame's own write.
+    let outcome = match outcome {
+        WireWriteOutcome::Accepted { raft_state } => {
+            let raft_state = Arc::new(raft_state);
+            *last = Some(Arc::clone(&raft_state));
+            WriteOutcome::Accepted {
+                data_id,
+                raft_state,
+            }
+        }
+        WireWriteOutcome::AcceptedStateUnchanged => match last {
+            Some(raft_state) => WriteOutcome::Accepted {
+                data_id,
+                raft_state: Arc::clone(raft_state),
+            },
+            None => WriteOutcome::Failed {
+                data_id,
+                error: zslg_log::Error::Log(zslg_log::LogError::Codec(
+                    "write stream: an ack named the last Raft state before any was sent".into(),
+                )),
+            },
         },
-        WireWriteOutcome::Rejected { error, raft_state } => WriteOutcome::Rejected {
-            data_id,
-            error: Error::from(error).into(),
-            raft_state,
-        },
+        WireWriteOutcome::Rejected { error, raft_state } => {
+            let raft_state = Arc::new(raft_state);
+            *last = Some(Arc::clone(&raft_state));
+            WriteOutcome::Rejected {
+                data_id,
+                error: Error::from(error).into(),
+                raft_state,
+            }
+        }
         WireWriteOutcome::Failed { error } => WriteOutcome::Failed {
             data_id,
             error: Error::from(error).into(),
         },
+    };
+    match drift {
+        Some(drift_err) => WriteOutcome::Failed {
+            data_id,
+            error: Error::from(drift_err).into(),
+        },
+        None => outcome,
     }
 }
 
@@ -180,8 +210,9 @@ fn resolve_response(
     out: &Feed<Result<WriteOutcome, Error>, Infinite>,
     resp: WriteStreamResponse,
     drift: Option<zslg_net_wire::Error>,
+    last_state: &mut Option<Arc<RaftState>>,
 ) -> Result<(), ()> {
-    let write_outcome = to_outcome(resp, drift);
+    let write_outcome = to_outcome(resp, drift, last_state);
     // `try_send`: cap ≥ the in-flight window, so a Full would mean the consumer has
     // stalled a full window deep (dead connection) — never block the reactor.
     match out.try_send(Ok(write_outcome)) {
@@ -227,6 +258,7 @@ mod tests {
                 },
             },
             drift,
+            &mut None,
         )
         .unwrap();
         assert!(matches!(
@@ -250,6 +282,7 @@ mod tests {
                 },
             },
             None,
+            &mut None,
         )
         .unwrap();
         assert!(matches!(
@@ -274,7 +307,60 @@ mod tests {
                 },
             },
             None,
+            &mut None,
         );
         assert!(res.is_err());
+    }
+
+    /// The server sends the Raft state once and then says "the same" until
+    /// it changes: every accepted write still comes out with a state, the
+    /// one the stream last carried, without a copy.
+    #[test]
+    fn an_ack_without_a_state_has_the_last_one_the_stream_carried() {
+        let accepted = |raft_state: Option<RaftState>| WriteStreamResponse {
+            data_id: data_id(1),
+            outcome: match raft_state {
+                Some(raft_state) => WireWriteOutcome::Accepted { raft_state },
+                None => WireWriteOutcome::AcceptedStateUnchanged,
+            },
+        };
+        let state_of = |outcome| match outcome {
+            WriteOutcome::Accepted { raft_state, .. } => raft_state,
+            other => panic!("expected an accepted write, got {other:?}"),
+        };
+        let mut last = None;
+
+        assert!(
+            matches!(
+                to_outcome(accepted(None), None, &mut last),
+                WriteOutcome::Failed { .. }
+            ),
+            "nothing was carried yet: that write cannot be reported as accepted"
+        );
+
+        let term_1 = RaftState {
+            raft_term: 1,
+            ..RaftState::empty()
+        };
+        let first = state_of(to_outcome(accepted(Some(term_1)), None, &mut last));
+        let second = state_of(to_outcome(accepted(None), None, &mut last));
+        assert_eq!(first.raft_term, 1);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // A frame that fails for clock drift still carries the stream's state.
+        let term_2 = RaftState {
+            raft_term: 2,
+            ..RaftState::empty()
+        };
+        let drift = Some(zslg_net_wire::Error::Clock(ClockError::HlcDriftTooLarge {
+            peer: Hlc(0),
+            local: Hlc(0),
+        }));
+        assert!(matches!(
+            to_outcome(accepted(Some(term_2)), drift, &mut last),
+            WriteOutcome::Failed { .. }
+        ));
+        let third = state_of(to_outcome(accepted(None), None, &mut last));
+        assert_eq!(third.raft_term, 2);
     }
 }
