@@ -22,6 +22,8 @@ pub(crate) use invariants::{
 };
 mod cutoff_observer;
 pub(crate) use cutoff_observer::CutoffObserver;
+mod unstable_tail;
+pub(crate) use unstable_tail::write_until_in_unstable_tail;
 
 // ── cluster helpers ───────────────────────────────────────────────────
 
