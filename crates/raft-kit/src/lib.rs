@@ -7,12 +7,14 @@
 //! The modules are re-exported under openraft's own names so engine
 //! documentation stays applicable.
 
-pub use openraft::{error, network, raft, storage};
+pub use openraft::{error, log_id, network, raft, storage, testing, type_config, vote};
 
 pub use openraft::declare_raft_types;
+pub use openraft::storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine};
+pub use openraft::type_config::alias;
+pub use openraft::type_config::async_runtime::WatchReceiver;
 pub use openraft::{
-    CommittedLeaderId, Config, Entry, EntryPayload, LogId, LogState, Membership, OptionalSend,
-    Raft, RaftLogId, RaftLogReader, RaftMetrics, RaftNetwork, RaftNetworkFactory,
-    RaftSnapshotBuilder, RaftStorage, Snapshot, SnapshotMeta, SnapshotPolicy, StorageError,
-    StorageIOError, StoredMembership, TokioRuntime, Vote,
+    Config, Entry, EntryPayload, LogId, LogState, Membership, OptionalSend, Raft, RaftLogReader,
+    RaftMetrics, RaftNetworkFactory, RaftNetworkV2, RaftSnapshotBuilder, RaftTypeConfig, Snapshot,
+    SnapshotMeta, SnapshotPolicy, StorageError, StoredMembership, TokioRuntime, Vote,
 };

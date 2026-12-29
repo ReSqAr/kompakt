@@ -69,18 +69,18 @@ pub(super) fn encode_meta_key(slot: RaftMetaSlot) -> [u8; META_KEY_WIDTH] {
     [slot.as_byte()]
 }
 
-/// The raft-meta singletons — the seven former string keys, now a fixed-width
-/// (1-byte) enum key. Never retired; every value is overwritten in place (LWW),
-/// and a multi-slot `WriteBatch` is atomic — the openraft apply/snapshot
-/// atomicity requirement.
+/// The raft-meta singletons, a fixed-width (1-byte) enum key. Never retired;
+/// every value is overwritten in place (LWW), and a multi-slot `WriteBatch` is
+/// atomic — the openraft apply/snapshot atomicity requirement.
+///
+/// Bytes 1 and 5 are reserved: they held the persisted commit index and the
+/// snapshot counter, which openraft 0.10 no longer needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum RaftMetaSlot {
     Vote,
-    Committed,
     LastApplied,
     LastPurged,
     LastMembership,
-    SnapshotIndex,
     SnapshotBlob,
 }
 
@@ -88,11 +88,9 @@ impl RaftMetaSlot {
     const fn as_byte(self) -> u8 {
         match self {
             Self::Vote => 0,
-            Self::Committed => 1,
             Self::LastApplied => 2,
             Self::LastPurged => 3,
             Self::LastMembership => 4,
-            Self::SnapshotIndex => 5,
             Self::SnapshotBlob => 6,
         }
     }

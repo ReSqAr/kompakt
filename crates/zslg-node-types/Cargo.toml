@@ -11,6 +11,10 @@ publish = false
 serde = { workspace = true, features = ["derive"] }
 uuid = { workspace = true, features = ["v4", "serde"] }
 
+[features]
+# `From<u64> for NodeId`, which openraft's storage test suite needs to name nodes.
+testing = []
+
 [lints]
 workspace = true
 

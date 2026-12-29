@@ -13,17 +13,19 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use dashmap::DashMap;
-use raft_kit::RaftNetwork;
-use raft_kit::RaftNetworkFactory;
-use raft_kit::error::{InstallSnapshotError, RPCError, RaftError, RemoteError, Unreachable};
+use std::future::Future;
+
+use raft_kit::alias::SnapshotOf;
+use raft_kit::alias::VoteOf;
+use raft_kit::error::{RPCError, Unreachable};
 use raft_kit::network::RPCOption;
 use raft_kit::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
+use raft_kit::{Raft, RaftNetworkFactory, RaftNetworkV2};
 use zslg_consensus::NodeId;
 use zslg_net::PeerAddr;
-use zslg_raft::{NodeInfo, Raft, TypeConfig};
+use zslg_raft::{NodeInfo, NodeStateMachine, TypeConfig};
 
 // ── fault injection: pairwise partitions ─────────────────────────────
 
@@ -69,9 +71,8 @@ impl Partition {
 
 // ── in-memory Raft transport ──────────────────────────────────────────
 
-#[derive(Clone)]
-pub struct MemRouter {
-    nodes: Arc<DashMap<NodeId, Raft>>,
+pub struct MemRouter<SM: NodeStateMachine> {
+    nodes: Arc<DashMap<NodeId, Raft<TypeConfig, SM>>>,
     source: NodeId,
     partition: Partition,
 }
@@ -79,15 +80,44 @@ pub struct MemRouter {
 /// The shared medium of one in-process cluster: the nodes' mailboxes and the
 /// partition state. Hand each node a [`MemFabric::router`] for itself and
 /// [`register`](MemFabric::register) the node once it is built.
-#[derive(Clone, Default)]
-pub struct MemFabric {
-    nodes: Arc<DashMap<NodeId, Raft>>,
+pub struct MemFabric<SM: NodeStateMachine> {
+    nodes: Arc<DashMap<NodeId, Raft<TypeConfig, SM>>>,
     partition: Partition,
 }
 
-impl MemFabric {
+// Manual impls: deriving would demand `SM: Clone` / `SM: Default`, which the
+// map of `Raft` handles never needs.
+impl<SM: NodeStateMachine> Clone for MemFabric<SM> {
+    fn clone(&self) -> Self {
+        Self {
+            nodes: self.nodes.clone(),
+            partition: self.partition.clone(),
+        }
+    }
+}
+
+impl<SM: NodeStateMachine> Default for MemFabric<SM> {
+    fn default() -> Self {
+        Self {
+            nodes: Arc::default(),
+            partition: Partition::default(),
+        }
+    }
+}
+
+impl<SM: NodeStateMachine> Clone for MemRouter<SM> {
+    fn clone(&self) -> Self {
+        Self {
+            nodes: self.nodes.clone(),
+            source: self.source,
+            partition: self.partition.clone(),
+        }
+    }
+}
+
+impl<SM: NodeStateMachine> MemFabric<SM> {
     #[must_use]
-    pub fn router(&self, source: NodeId) -> MemRouter {
+    pub fn router(&self, source: NodeId) -> MemRouter<SM> {
         MemRouter {
             nodes: self.nodes.clone(),
             source,
@@ -95,7 +125,7 @@ impl MemFabric {
         }
     }
 
-    pub fn register(&self, id: NodeId, raft: Raft) {
+    pub fn register(&self, id: NodeId, raft: Raft<TypeConfig, SM>) {
         self.nodes.insert(id, raft);
     }
 
@@ -105,8 +135,8 @@ impl MemFabric {
     }
 }
 
-impl RaftNetworkFactory<TypeConfig> for MemRouter {
-    type Network = MemNetwork;
+impl<SM: NodeStateMachine> RaftNetworkFactory<TypeConfig> for MemRouter<SM> {
+    type Network = MemNetwork<SM>;
     async fn new_client(&mut self, target: NodeId, _node: &NodeInfo) -> Self::Network {
         MemNetwork {
             router: self.nodes.clone(),
@@ -117,22 +147,27 @@ impl RaftNetworkFactory<TypeConfig> for MemRouter {
     }
 }
 
-pub struct MemNetwork {
-    router: Arc<DashMap<NodeId, Raft>>,
+pub struct MemNetwork<SM: NodeStateMachine> {
+    router: Arc<DashMap<NodeId, Raft<TypeConfig, SM>>>,
     source: NodeId,
     target: NodeId,
     partition: Partition,
 }
 
-impl MemNetwork {
-    // mirrors the RaftNetwork method signatures, whose error type is openraft's
-    fn check_link<E: std::error::Error>(&self) -> Result<(), RPCError<NodeId, NodeInfo, E>> {
+fn unreachable(msg: &str) -> RPCError<TypeConfig> {
+    RPCError::Unreachable(Unreachable::new(&UnreachableMsg(msg.into())))
+}
+
+impl<SM: NodeStateMachine> MemNetwork<SM> {
+    /// The target's `Raft`, unless the link is cut or the node is not registered.
+    fn target(&self) -> Result<Raft<TypeConfig, SM>, RPCError<TypeConfig>> {
         if self.partition.is_cut(self.source, self.target) {
-            return Err(RPCError::Unreachable(Unreachable::new(&UnreachableMsg(
-                "partitioned".into(),
-            ))));
+            return Err(unreachable("partitioned"));
         }
-        Ok(())
+        self.router
+            .get(&self.target)
+            .map(|r| r.value().clone())
+            .ok_or_else(|| unreachable("not registered"))
     }
 }
 
@@ -145,57 +180,50 @@ impl std::fmt::Display for UnreachableMsg {
 }
 impl std::error::Error for UnreachableMsg {}
 
-impl RaftNetwork<TypeConfig> for MemNetwork {
+impl<SM: NodeStateMachine> RaftNetworkV2<TypeConfig> for MemNetwork<SM> {
+    type SnapshotData = Vec<u8>;
+
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
         _: RPCOption,
-    ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, NodeInfo, RaftError<NodeId>>> {
-        self.check_link()?;
-        match self.router.get(&self.target) {
-            Some(raft) => raft
-                .append_entries(rpc)
-                .await
-                .map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e))),
-            None => Err(RPCError::Unreachable(Unreachable::new(&UnreachableMsg(
-                "not registered".into(),
-            )))),
-        }
+    ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
+        let raft = self.target()?;
+        raft.append_entries(rpc)
+            .await
+            .map_err(|e| unreachable(&e.to_string()))
     }
-    async fn install_snapshot(
-        &mut self,
-        rpc: InstallSnapshotRequest<TypeConfig>,
-        _: RPCOption,
-    ) -> Result<
-        InstallSnapshotResponse<NodeId>,
-        RPCError<NodeId, NodeInfo, RaftError<NodeId, InstallSnapshotError>>,
-    > {
-        self.check_link()?;
-        match self.router.get(&self.target) {
-            Some(raft) => raft
-                .install_snapshot(rpc)
-                .await
-                .map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e))),
-            None => Err(RPCError::Unreachable(Unreachable::new(&UnreachableMsg(
-                "not registered".into(),
-            )))),
-        }
-    }
+
     async fn vote(
         &mut self,
-        rpc: VoteRequest<NodeId>,
+        rpc: VoteRequest<TypeConfig>,
         _: RPCOption,
-    ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, NodeInfo, RaftError<NodeId>>> {
-        self.check_link()?;
-        match self.router.get(&self.target) {
-            Some(raft) => raft
-                .vote(rpc)
-                .await
-                .map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e))),
-            None => Err(RPCError::Unreachable(Unreachable::new(&UnreachableMsg(
-                "not registered".into(),
-            )))),
-        }
+    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
+        let raft = self.target()?;
+        raft.vote(rpc)
+            .await
+            .map_err(|e| unreachable(&e.to_string()))
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        vote: VoteOf<TypeConfig>,
+        snapshot: SnapshotOf<TypeConfig, Vec<u8>>,
+        _cancel: impl Future<Output = raft_kit::error::ReplicationClosed> + Send + 'static,
+        _: RPCOption,
+    ) -> Result<SnapshotResponse<TypeConfig>, raft_kit::error::StreamingError<TypeConfig>> {
+        let raft = self.target().map_err(|_| {
+            raft_kit::error::StreamingError::from(Unreachable::new(&UnreachableMsg(
+                "unreachable".into(),
+            )))
+        })?;
+        raft.install_full_snapshot(vote, snapshot)
+            .await
+            .map_err(|e| {
+                raft_kit::error::StreamingError::from(Unreachable::new(&UnreachableMsg(
+                    e.to_string(),
+                )))
+            })
     }
 }
 
@@ -205,10 +233,10 @@ pub fn test_membership_map(ids: &[NodeId]) -> BTreeMap<NodeId, NodeInfo> {
         .map(|id| {
             (
                 *id,
-                NodeInfo(Some(PeerAddr {
+                NodeInfo(PeerAddr {
                     addr: "127.0.0.1:0".into(),
                     server_name: "localhost".into(),
-                })),
+                }),
             )
         })
         .collect()

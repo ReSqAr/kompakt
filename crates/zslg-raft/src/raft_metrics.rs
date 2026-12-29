@@ -3,12 +3,16 @@
 //! needing the node that owns the engine.
 
 use raft_kit::RaftMetrics;
-use tokio::sync::watch;
-use zslg_node_types::NodeId;
-use zslg_raft_types::NodeInfo;
+use raft_kit::alias::WatchReceiverOf;
+use zslg_raft_types::TypeConfig;
+
+/// The engine's metrics channel: `borrow_watched()` for the current value,
+/// `changed()` to wait for the next. openraft's receiver wraps tokio's and does
+/// not expose it.
+pub type MetricsReceiver = WatchReceiverOf<TypeConfig, RaftMetrics<TypeConfig>>;
 
 pub trait RaftMetricsSource: Send + Sync + 'static {
     /// A receiver primed with the current metrics; notified on every change.
     #[must_use]
-    fn metrics(&self) -> watch::Receiver<RaftMetrics<NodeId, NodeInfo>>;
+    fn metrics(&self) -> MetricsReceiver;
 }

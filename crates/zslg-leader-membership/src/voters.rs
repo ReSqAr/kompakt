@@ -124,9 +124,10 @@ impl VoterEvictionJob {
     /// node-lifecycle docs it "enters the Candidate state and continues to
     /// increase their term and elect themselves" forever. A node that applies
     /// its own removal knows it is a non-voter and stops campaigning by
-    /// construction. openraft 0.9.24 also has no `transfer_leader` (`Trigger`
-    /// offers only `elect`/`heartbeat`/`snapshot`/`purge_log`), so self-removal
-    /// is the only lever that moves leadership away at all; `ChangeMembershipError`
+    /// construction. openraft 0.10 offers `Trigger::transfer_leader`, but this
+    /// workspace's network leaves `RaftNetworkV2::transfer_leader` at its
+    /// "unreachable" default, so self-removal is the only lever that moves
+    /// leadership away; `ChangeMembershipError`
     /// has no self-removal guard, so it is permitted.
     async fn tick_self_eviction(&self, self_absent_since: &mut AbsentFromConfigTracker) {
         // Fan out one probe task per voter and stop the instant the outcome is
@@ -135,6 +136,14 @@ impl VoterEvictionJob {
         // either affirmatively dropped us or become unreachable, the remaining
         // in-flight probes cannot change the answer, so we do not wait on them.
         let voters = self.leadership.voter_ids();
+        // Already removed: nothing left to do, and re-issuing the removal would
+        // be harmful. openraft appends a fresh membership entry for every
+        // `change_membership`, even an identical one, and its removed-leader
+        // step-down timer restarts on each new removing config — retried every
+        // poll tick, the leader would never get to step down.
+        if !voters.contains(&self.self_node_id) {
+            return;
+        }
         let probed: Vec<NodeId> = self
             .leadership
             .voter_server_names()

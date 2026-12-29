@@ -8,34 +8,34 @@
 //! difference. See `RaftConsensus` for the
 //! server-side counterpart.
 
-use raft_kit::error::{InstallSnapshotError, RaftError};
+use raft_kit::alias::{SnapshotOf, VoteOf};
+use raft_kit::error::{Fatal, RaftError};
 use raft_kit::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
 
-use zslg_node_types::NodeId;
 use zslg_raft_types::TypeConfig;
+
+/// The snapshot a leader ships: the whole state, as one value.
+pub type FullSnapshot = SnapshotOf<TypeConfig, Vec<u8>>;
 
 #[async_trait::async_trait]
 pub trait RaftTransport: Send + Sync + 'static {
     async fn append_entries(
         &self,
         rpc: AppendEntriesRequest<TypeConfig>,
-    ) -> Result<Result<AppendEntriesResponse<NodeId>, RaftError<NodeId>>, crate::Error>;
+    ) -> Result<Result<AppendResult<TypeConfig>, RaftError<TypeConfig>>, crate::Error>;
 
     async fn vote(
         &self,
-        rpc: VoteRequest<NodeId>,
-    ) -> Result<Result<VoteResponse<NodeId>, RaftError<NodeId>>, crate::Error>;
+        rpc: VoteRequest<TypeConfig>,
+    ) -> Result<Result<VoteResponse<TypeConfig>, RaftError<TypeConfig>>, crate::Error>;
 
-    async fn install_snapshot(
+    async fn full_snapshot(
         &self,
-        rpc: InstallSnapshotRequest<TypeConfig>,
-    ) -> Result<
-        Result<InstallSnapshotResponse<NodeId>, RaftError<NodeId, InstallSnapshotError>>,
-        crate::Error,
-    >;
+        vote: VoteOf<TypeConfig>,
+        snapshot: FullSnapshot,
+    ) -> Result<Result<SnapshotResponse<TypeConfig>, Fatal<TypeConfig>>, crate::Error>;
 }
 
 /// Any local `RaftConsensus` is a `RaftTransport`:
@@ -48,22 +48,20 @@ impl<T: crate::RaftConsensus + ?Sized> RaftTransport for T {
     async fn append_entries(
         &self,
         rpc: AppendEntriesRequest<TypeConfig>,
-    ) -> Result<Result<AppendEntriesResponse<NodeId>, RaftError<NodeId>>, crate::Error> {
+    ) -> Result<Result<AppendResult<TypeConfig>, RaftError<TypeConfig>>, crate::Error> {
         Ok(crate::RaftConsensus::append_entries(self, rpc).await)
     }
     async fn vote(
         &self,
-        rpc: VoteRequest<NodeId>,
-    ) -> Result<Result<VoteResponse<NodeId>, RaftError<NodeId>>, crate::Error> {
+        rpc: VoteRequest<TypeConfig>,
+    ) -> Result<Result<VoteResponse<TypeConfig>, RaftError<TypeConfig>>, crate::Error> {
         Ok(crate::RaftConsensus::vote(self, rpc).await)
     }
-    async fn install_snapshot(
+    async fn full_snapshot(
         &self,
-        rpc: InstallSnapshotRequest<TypeConfig>,
-    ) -> Result<
-        Result<InstallSnapshotResponse<NodeId>, RaftError<NodeId, InstallSnapshotError>>,
-        crate::Error,
-    > {
-        Ok(crate::RaftConsensus::install_snapshot(self, rpc).await)
+        vote: VoteOf<TypeConfig>,
+        snapshot: FullSnapshot,
+    ) -> Result<Result<SnapshotResponse<TypeConfig>, Fatal<TypeConfig>>, crate::Error> {
+        Ok(crate::RaftConsensus::full_snapshot(self, vote, snapshot).await)
     }
 }

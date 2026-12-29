@@ -22,6 +22,10 @@ zslg-node-types = { workspace = true }
 zslg-raft-types = { workspace = true }
 zslg-time-types = { workspace = true }
 
+[features]
+# Test-only shims on the id and node types, for openraft's own test suites.
+testing = ["zslg-node-types/testing", "zslg-raft-types/testing"]
+
 [lints]
 workspace = true
 

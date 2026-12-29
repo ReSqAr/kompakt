@@ -4,3 +4,4 @@
 mod cluster_tcp_test;
 mod partition;
 mod replicated_state;
+mod snapshot_catch_up;

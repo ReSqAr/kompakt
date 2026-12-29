@@ -257,6 +257,123 @@ impl HasHlc for SnapshotEntry {
     }
 }
 
+/// The replicated and local logs and the storage under them: storage, codec, gaps, truncation, subscriptions.
+#[derive(Debug, Clone, PartialEq, Error, Serialize, Deserialize)]
+pub enum LogError {
+    /// Storage I/O failure.
+    #[error("storage error: {0}")]
+    Storage(String),
+
+    /// The leader's local stable log has not yet caught up with the committed
+    /// manifest, so a snapshot's global index assignment cannot continue from
+    /// it. Backpressure, not a fault: the leader re-ingests its own snapshots
+    /// through the object store, so this clears on its own. Distinct from
+    /// `Storage` precisely so it does not report as a storage failure
+    /// (`SnapshotState::WaitingForStableLog`).
+    #[error(
+        "stable log behind manifest: end_index={end_index:?}, manifest_end_index={manifest_end_index:?}"
+    )]
+    StableLogBehindManifest {
+        end_index: Option<LogIndex>,
+        manifest_end_index: LogIndex,
+    },
+
+    /// A gap or ordering violation in the stable log's recoverable history:
+    /// the never-GC'd snapshots that must tile an index window skipped an
+    /// index, delivered one out of HLC order, or stopped short of the window;
+    /// or a served stable read would emit a non-contiguous / HLC-regressing
+    /// entry. The stable history is meant to be a gapless, HLC-monotonic,
+    /// index-ordered stream fully tiled by object-store snapshots (design doc
+    /// §794; CLAUDE.md §8) — a violation is a serious invariant breach,
+    /// surfaced loudly instead of forwarding a gap to a reader. Distinct from a
+    /// transient `Storage`/`ObjectStore` fault so callers and metrics can page
+    /// on it specifically.
+    #[error("stable log gap: {0}")]
+    StableLogGap(String),
+
+    /// postcard serialisation/deserialisation failure.
+    #[error("codec error: {0}")]
+    Codec(String),
+
+    /// A finite stream ended without its producer declaring completion (see
+    /// `channel::End::Aborted`): the producer panicked, or was discarded before
+    /// it ran. Items may be missing, so a consumer that needs the whole stream
+    /// must fail rather than treat it as a clean end.
+    #[error("stream {what} ended without closing; it may be truncated")]
+    StreamTruncated { what: String },
+
+    /// A subscription stream ended. Subscriptions are infinite by contract — a
+    /// replica's append stream never completes — so any end means the upstream
+    /// went away: a dropped connection, or a peer that is shutting down or not
+    /// routable. A *declared* close is no different: it only ever comes from a
+    /// stub with nothing to serve. The subscriber backs off and resumes from its
+    /// durable cursor.
+
+    /// A subscription stream ended without naming its peer — produced inside
+    /// `integrate_loop`, which serves any upstream and so cannot attribute it.
+    /// The per-peer caller re-wraps it as `Error::SubscriptionEnded`.
+    #[error("subscription stream ended: {reason}")]
+    SubscriptionStreamEnded { reason: String },
+
+    /// A client write exceeded `WriterConfig::write_timeout` (default 10s),
+    /// covering the admission-acquire + fan-out phases, so a leaked permit or a
+    /// stalled self/loopback target surfaces as a bounded error instead of a
+    /// silent hang.
+    #[error("write timed out after {elapsed:?}")]
+    WriteTimeout { elapsed: std::time::Duration },
+
+    /// A quorum read could not confirm replica catch-up within the deadline.
+    /// The system may be partitioned or an upstream may be unrecoverable;
+    /// callers can retry or fall back to a weaker read level.
+    #[error("quorum read timed out after {timeout:?}")]
+    QuorumReadTimeout { timeout: std::time::Duration },
+}
+
+impl LogError {
+    /// A stable, low-cardinality label naming the variant — for metric labels
+    /// and structured logging. Keep these strings stable; they are a metric
+    /// label dimension.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::QuorumReadTimeout { .. } => "quorum_read_timeout",
+            Self::Storage(_) => "storage",
+            Self::StableLogBehindManifest { .. } => "stable_log_behind_manifest",
+            Self::StableLogGap(_) => "stable_log_gap",
+            Self::SubscriptionStreamEnded { .. } => "subscription_stream_ended",
+            Self::Codec(_) => "codec",
+            Self::StreamTruncated { .. } => "stream_truncated",
+            Self::WriteTimeout { .. } => "write_timeout",
+        }
+    }
+}
+
+/// Adapt any displayable error into [`LogError::Codec`], prefixed with what was being done.
+pub trait ToCodec<T> {
+    /// # Errors
+    /// The original error, rendered into a [`LogError::Codec`] with `context`.
+    fn to_codec(self, context: &str) -> Result<T, LogError>;
+}
+
+impl<T, E: std::fmt::Display> ToCodec<T> for Result<T, E> {
+    fn to_codec(self, context: &str) -> Result<T, LogError> {
+        self.map_err(|e| LogError::Codec(format!("{context}: {e}")))
+    }
+}
+
+/// Adapt any displayable error into [`LogError::Storage`], prefixed with what was being done.
+pub trait ToStorage<T> {
+    /// # Errors
+    /// The original error, rendered into a [`LogError::Storage`] with `context`.
+    fn to_storage(self, context: &str) -> Result<T, LogError>;
+}
+
+impl<T, E: std::fmt::Display> ToStorage<T> for Result<T, E> {
+    fn to_storage(self, context: &str) -> Result<T, LogError> {
+        self.map_err(|e| LogError::Storage(format!("{context}: {e}")))
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -398,122 +515,5 @@ mod tests {
         let decoded: Data = postcard::from_bytes(&bytes).expect("decode");
         assert_eq!(decoded, d);
         assert!(decoded.blob.is_empty());
-    }
-}
-
-/// The replicated and local logs and the storage under them: storage, codec, gaps, truncation, subscriptions.
-#[derive(Debug, Clone, PartialEq, Error, Serialize, Deserialize)]
-pub enum LogError {
-    /// Storage I/O failure.
-    #[error("storage error: {0}")]
-    Storage(String),
-
-    /// The leader's local stable log has not yet caught up with the committed
-    /// manifest, so a snapshot's global index assignment cannot continue from
-    /// it. Backpressure, not a fault: the leader re-ingests its own snapshots
-    /// through the object store, so this clears on its own. Distinct from
-    /// `Storage` precisely so it does not report as a storage failure
-    /// (`SnapshotState::WaitingForStableLog`).
-    #[error(
-        "stable log behind manifest: end_index={end_index:?}, manifest_end_index={manifest_end_index:?}"
-    )]
-    StableLogBehindManifest {
-        end_index: Option<LogIndex>,
-        manifest_end_index: LogIndex,
-    },
-
-    /// A gap or ordering violation in the stable log's recoverable history:
-    /// the never-GC'd snapshots that must tile an index window skipped an
-    /// index, delivered one out of HLC order, or stopped short of the window;
-    /// or a served stable read would emit a non-contiguous / HLC-regressing
-    /// entry. The stable history is meant to be a gapless, HLC-monotonic,
-    /// index-ordered stream fully tiled by object-store snapshots (design doc
-    /// §794; CLAUDE.md §8) — a violation is a serious invariant breach,
-    /// surfaced loudly instead of forwarding a gap to a reader. Distinct from a
-    /// transient `Storage`/`ObjectStore` fault so callers and metrics can page
-    /// on it specifically.
-    #[error("stable log gap: {0}")]
-    StableLogGap(String),
-
-    /// postcard serialisation/deserialisation failure.
-    #[error("codec error: {0}")]
-    Codec(String),
-
-    /// A finite stream ended without its producer declaring completion (see
-    /// `channel::End::Aborted`): the producer panicked, or was discarded before
-    /// it ran. Items may be missing, so a consumer that needs the whole stream
-    /// must fail rather than treat it as a clean end.
-    #[error("stream {what} ended without closing; it may be truncated")]
-    StreamTruncated { what: String },
-
-    /// A subscription stream ended. Subscriptions are infinite by contract — a
-    /// replica's append stream never completes — so any end means the upstream
-    /// went away: a dropped connection, or a peer that is shutting down or not
-    /// routable. A *declared* close is no different: it only ever comes from a
-    /// stub with nothing to serve. The subscriber backs off and resumes from its
-    /// durable cursor.
-
-    /// A subscription stream ended without naming its peer — produced inside
-    /// `integrate_loop`, which serves any upstream and so cannot attribute it.
-    /// The per-peer caller re-wraps it as `Error::SubscriptionEnded`.
-    #[error("subscription stream ended: {reason}")]
-    SubscriptionStreamEnded { reason: String },
-
-    /// A client write exceeded `WriterConfig::write_timeout` (default 10s),
-    /// covering the admission-acquire + fan-out phases, so a leaked permit or a
-    /// stalled self/loopback target surfaces as a bounded error instead of a
-    /// silent hang.
-    #[error("write timed out after {elapsed:?}")]
-    WriteTimeout { elapsed: std::time::Duration },
-
-    /// A quorum read could not confirm replica catch-up within the deadline.
-    /// The system may be partitioned or an upstream may be unrecoverable;
-    /// callers can retry or fall back to a weaker read level.
-    #[error("quorum read timed out after {timeout:?}")]
-    QuorumReadTimeout { timeout: std::time::Duration },
-}
-
-impl LogError {
-    /// A stable, low-cardinality label naming the variant — for metric labels
-    /// and structured logging. Keep these strings stable; they are a metric
-    /// label dimension.
-    #[must_use]
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::QuorumReadTimeout { .. } => "quorum_read_timeout",
-            Self::Storage(_) => "storage",
-            Self::StableLogBehindManifest { .. } => "stable_log_behind_manifest",
-            Self::StableLogGap(_) => "stable_log_gap",
-            Self::SubscriptionStreamEnded { .. } => "subscription_stream_ended",
-            Self::Codec(_) => "codec",
-            Self::StreamTruncated { .. } => "stream_truncated",
-            Self::WriteTimeout { .. } => "write_timeout",
-        }
-    }
-}
-
-/// Adapt any displayable error into [`LogError::Codec`], prefixed with what was being done.
-pub trait ToCodec<T> {
-    /// # Errors
-    /// The original error, rendered into a [`LogError::Codec`] with `context`.
-    fn to_codec(self, context: &str) -> Result<T, LogError>;
-}
-
-impl<T, E: std::fmt::Display> ToCodec<T> for Result<T, E> {
-    fn to_codec(self, context: &str) -> Result<T, LogError> {
-        self.map_err(|e| LogError::Codec(format!("{context}: {e}")))
-    }
-}
-
-/// Adapt any displayable error into [`LogError::Storage`], prefixed with what was being done.
-pub trait ToStorage<T> {
-    /// # Errors
-    /// The original error, rendered into a [`LogError::Storage`] with `context`.
-    fn to_storage(self, context: &str) -> Result<T, LogError>;
-}
-
-impl<T, E: std::fmt::Display> ToStorage<T> for Result<T, E> {
-    fn to_storage(self, context: &str) -> Result<T, LogError> {
-        self.map_err(|e| LogError::Storage(format!("{context}: {e}")))
     }
 }

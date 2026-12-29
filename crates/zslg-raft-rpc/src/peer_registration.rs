@@ -2,15 +2,13 @@
 //! registers every member's address as the membership changes, and `warn!`s
 //! periodically while the membership is empty — a node stuck with no routes
 //! can reach no one, so it must be surfaced even when no event fires.
+use raft_kit::{RaftMetrics, WatchReceiver};
 use std::sync::Arc;
 use std::time::Duration;
 use zslg_net::Router;
-use zslg_raft::RaftMetricsSource;
+use zslg_raft::{RaftMetricsSource, TypeConfig};
 
 use tokio_util::sync::CancellationToken;
-
-use zslg_consensus::NodeId;
-use zslg_raft::NodeInfo;
 
 /// Cadence for re-checking (and `warn!`ing about) empty raft membership. The
 /// first tick lands one interval in, giving a natural startup grace before the
@@ -31,7 +29,7 @@ impl PeerRegistrationWatcher {
     pub async fn run<E>(self, cancel: CancellationToken) -> Result<(), E> {
         tracing::info!("peer registration watcher: starting");
         let mut rx = self.raft.metrics();
-        self.sync(&rx.borrow());
+        self.sync(&rx.borrow_watched());
 
         // Periodic re-check so an *empty* membership (no peer routes registered)
         // is surfaced even when no membership-change event fires — a node stuck
@@ -50,10 +48,10 @@ impl PeerRegistrationWatcher {
                         tracing::info!("peer registration watcher: raft metrics closed");
                         return Ok(());
                     }
-                    self.sync(&rx.borrow());
+                    self.sync(&rx.borrow_watched());
                 }
                 _ = warn_tick.tick() => {
-                    if self.sync(&rx.borrow()) == 0 {
+                    if self.sync(&rx.borrow_watched()) == 0 {
                         tracing::warn!(
                             "peer registration watcher: raft membership is empty — no peer \
                              routes registered (needs a leader to push membership, or local \
@@ -67,10 +65,10 @@ impl PeerRegistrationWatcher {
 
     /// Register every peer address from the current membership. Returns the
     /// number of nodes seen so the caller can detect an empty membership.
-    fn sync(&self, metrics: &raft_kit::RaftMetrics<NodeId, NodeInfo>) -> usize {
+    fn sync(&self, metrics: &RaftMetrics<TypeConfig>) -> usize {
         let mut count = 0usize;
         for (node_id, node) in metrics.membership_config.nodes() {
-            self.net.register_peer(*node_id, (**node).clone());
+            self.net.register_peer(*node_id, node.0.clone());
             count = count.saturating_add(1);
         }
         count

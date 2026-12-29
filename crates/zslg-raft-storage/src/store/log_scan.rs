@@ -1,18 +1,13 @@
 //! Scans over the raft log column family.
 
 use crate::Error;
-use raft_kit::Entry;
-use raft_kit::LogId;
-use raft_kit::RaftLogId;
 use rocksdb_kit::Storage;
 use std::ops::{Bound, RangeBounds};
-use zslg_consensus::NodeId;
 use zslg_consensus::RaftLogIndex;
 use zslg_log::LogError;
 use zslg_log::ToCodec;
-use zslg_raft::TypeConfig;
 
-use super::{RAFT_LOG_CF, decode_log_key, encode_log_key, encode_log_primary};
+use super::{Entry, LogId, RAFT_LOG_CF, decode_log_key, encode_log_key, encode_log_primary};
 // SUPER
 
 /// The callback [`for_each_log_entry`] feeds: `(index, payload)`, answering
@@ -90,7 +85,7 @@ pub(super) fn newest_live_index(storage: &Storage) -> Result<Option<RaftLogIndex
 pub(super) fn newest_live_entry(
     storage: &Storage,
     floor: Option<RaftLogIndex>,
-) -> Result<Option<LogId<NodeId>>, Error> {
+) -> Result<Option<LogId>, Error> {
     let Some(index) = newest_live_index(storage)? else {
         return Ok(None);
     };
@@ -110,9 +105,8 @@ pub(super) fn newest_live_entry(
     };
     // PINNING RULE: `pinned` holds its block in the block cache. It must not
     // cross an `.await` or a batch commit — decode here and let it drop.
-    let entry: Entry<TypeConfig> =
-        postcard::from_bytes::<Entry<TypeConfig>>(&pinned).to_codec("decode raft entry")?;
-    Ok(Some(*RaftLogId::get_log_id(&entry)))
+    let entry: Entry = postcard::from_bytes::<Entry>(&pinned).to_codec("decode raft entry")?;
+    Ok(Some(entry.log_id))
 }
 
 pub(super) fn bounds_to_pair<RB: RangeBounds<u64>>(range: &RB) -> (RaftLogIndex, RaftLogIndex) {

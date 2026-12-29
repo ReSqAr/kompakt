@@ -33,9 +33,10 @@
 //! cannot encode its own reply. Reordering variants silently reinterprets every
 //! message that crosses a version boundary, so new variants go on the end.
 
-use raft_kit::error::{InstallSnapshotError, RaftError};
+use raft_kit::alias::{LogIdOf, SnapshotMetaOf, VoteOf};
+use raft_kit::error::{Fatal, RaftError};
 use raft_kit::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
+    AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, StreamAppendError,
     VoteRequest, VoteResponse,
 };
 use serde::{Deserialize, Serialize};
@@ -83,10 +84,14 @@ pub enum RpcRaftRequest {
         request: AppendEntriesRequest<TypeConfig>,
     },
     Vote {
-        request: VoteRequest<NodeId>,
+        request: VoteRequest<TypeConfig>,
     },
-    InstallSnapshot {
-        request: InstallSnapshotRequest<TypeConfig>,
+    /// The whole snapshot in one frame (openraft 0.10 has no chunked install).
+    /// Bounded by the frame cap, which is checked before any allocation.
+    FullSnapshot {
+        vote: VoteOf<TypeConfig>,
+        meta: SnapshotMetaOf<TypeConfig>,
+        data: Vec<u8>,
     },
     AddMember {
         node_id: NodeId,
@@ -100,7 +105,7 @@ impl RpcRaftRequest {
         match self {
             Self::AppendEntries { .. } => "RaftAppendEntries",
             Self::Vote { .. } => "RaftVote",
-            Self::InstallSnapshot { .. } => "RaftInstallSnapshot",
+            Self::FullSnapshot { .. } => "RaftFullSnapshot",
             Self::AddMember { .. } => "RaftAddMember",
         }
     }
@@ -195,16 +200,34 @@ pub struct WriteStreamResponse {
     pub outcome: WriteOutcome,
 }
 
+/// The serde form of an openraft `AppendResult`.
+///
+/// `AppendError` is deliberately not serde, so the wire owns its format: it
+/// carries `StreamAppendError`, which is `AppendError` without the conflict
+/// hint. The hint is an optimisation for the leader's next probe; without it
+/// the leader falls back to its ordinary one-step back-off.
+pub type WireAppendResult = Result<Option<LogIdOf<TypeConfig>>, StreamAppendError<TypeConfig>>;
+
+/// `AppendResult` → its wire form (drops the conflict hint).
+pub fn append_result_to_wire(result: AppendResult<TypeConfig>) -> WireAppendResult {
+    result.map_err(StreamAppendError::from)
+}
+
+/// The wire form → `AppendResult` (a conflict arrives without a hint).
+pub fn append_result_from_wire(result: WireAppendResult) -> AppendResult<TypeConfig> {
+    result.map_err(AppendError::from)
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum RpcRaftFrame {
     AppendEntries {
-        response: Result<AppendEntriesResponse<NodeId>, RaftError<NodeId>>,
+        response: Result<WireAppendResult, RaftError<TypeConfig>>,
     },
     Vote {
-        response: Result<VoteResponse<NodeId>, RaftError<NodeId>>,
+        response: Result<VoteResponse<TypeConfig>, RaftError<TypeConfig>>,
     },
-    InstallSnapshot {
-        response: Result<InstallSnapshotResponse<NodeId>, RaftError<NodeId, InstallSnapshotError>>,
+    FullSnapshot {
+        response: Result<SnapshotResponse<TypeConfig>, Fatal<TypeConfig>>,
     },
     AddMember {
         state: RaftState,
@@ -238,6 +261,7 @@ pub enum RpcFrame {
 )]
 mod tests {
     use super::*;
+    use raft_kit::{LogId, SnapshotMeta, StoredMembership, Vote};
 
     // ── kind() strings ──────────────────────────────────────────────────
 
@@ -259,6 +283,145 @@ mod tests {
             .kind(),
             "RaftAddMember"
         );
+    }
+
+    // ── openraft 0.10 shapes ────────────────────────────────────────────
+
+    fn test_log_id(index: u64) -> LogIdOf<TypeConfig> {
+        let leader = <raft_kit::alias::LeaderIdOf<TypeConfig> as raft_kit::vote::RaftLeaderId>::new(
+            3,
+            NodeId::new_v4(),
+        );
+        LogId::new(leader, index)
+    }
+
+    fn full_snapshot_request(len: usize) -> RpcRaftRequest {
+        let node = NodeId::new_v4();
+        RpcRaftRequest::FullSnapshot {
+            vote: Vote::new(3, node),
+            meta: SnapshotMeta {
+                last_log_id: Some(test_log_id(9)),
+                last_membership: StoredMembership::default(),
+            },
+            data: vec![0xAB; len],
+        }
+    }
+
+    #[test]
+    fn full_snapshot_request_round_trips() {
+        let request = full_snapshot_request(1024);
+        let bytes = postcard::to_stdvec(&request).expect("encode");
+        let RpcRaftRequest::FullSnapshot { vote, meta, data } =
+            postcard::from_bytes(&bytes).expect("decode")
+        else {
+            panic!("variant changed on the wire");
+        };
+        let RpcRaftRequest::FullSnapshot {
+            vote: v0,
+            meta: m0,
+            data: d0,
+        } = request
+        else {
+            unreachable!()
+        };
+        assert_eq!((vote, meta.last_log_id, data), (v0, m0.last_log_id, d0));
+        assert_eq!(request_kind(&full_snapshot_request(0)), "RaftFullSnapshot");
+    }
+
+    fn request_kind(r: &RpcRaftRequest) -> &'static str {
+        r.kind()
+    }
+
+    #[test]
+    fn full_snapshot_response_round_trips() {
+        let node = NodeId::new_v4();
+        let frame = RpcRaftFrame::FullSnapshot {
+            response: Ok(SnapshotResponse {
+                vote: Vote::new(4, node),
+            }),
+        };
+        let bytes = postcard::to_stdvec(&frame).expect("encode");
+        let RpcRaftFrame::FullSnapshot { response } = postcard::from_bytes(&bytes).expect("decode")
+        else {
+            panic!("variant changed on the wire");
+        };
+        assert_eq!(response.expect("ok").vote, Vote::new(4, node));
+    }
+
+    #[test]
+    fn append_result_survives_the_wire() {
+        let node = NodeId::new_v4();
+        let cases: Vec<AppendResult<TypeConfig>> = vec![
+            Ok(None),
+            Ok(Some(test_log_id(5))),
+            Err(AppendError::HigherVote(Vote::new(8, node))),
+            Err(AppendError::Conflict {
+                log_id: test_log_id(2),
+                hint: None,
+            }),
+        ];
+        for case in cases {
+            let frame = RpcRaftFrame::AppendEntries {
+                response: Ok(append_result_to_wire(case.clone())),
+            };
+            let bytes = postcard::to_stdvec(&frame).expect("encode");
+            let RpcRaftFrame::AppendEntries { response } =
+                postcard::from_bytes(&bytes).expect("decode")
+            else {
+                panic!("variant changed on the wire");
+            };
+            let back = append_result_from_wire(response.expect("not a raft error"));
+            assert_eq!(back, case);
+        }
+    }
+
+    #[test]
+    fn append_conflict_hint_is_dropped_on_the_wire() {
+        let hinted: AppendResult<TypeConfig> = Err(AppendError::Conflict {
+            log_id: test_log_id(2),
+            hint: Some(raft_kit::raft::ConflictHint::new(vec![test_log_id(1)])),
+        });
+        let back = append_result_from_wire(append_result_to_wire(hinted));
+        assert!(matches!(
+            back,
+            Err(AppendError::Conflict { hint: None, .. })
+        ));
+    }
+
+    /// A snapshot is one frame, so the frame cap is the snapshot cap: the sink
+    /// refuses an oversized one at encode time and a hostile length prefix is
+    /// refused on read (see `frame::tests`). This pins the first half.
+    #[tokio::test]
+    async fn snapshot_over_the_frame_cap_is_refused_cleanly() {
+        use crate::frame::FrameSink;
+        // Room for a whole under-cap frame, so the write completes unread.
+        let (wr, _rd) = tokio::io::duplex(16 * 1024 * 1024);
+        let mut sink = FrameSink::new(wr, std::sync::Arc::new(NullClock), None);
+        let err = sink
+            .feed(full_snapshot_request(9 * 1024 * 1024))
+            .await
+            .expect_err("over the cap");
+        assert!(
+            matches!(err, crate::Error::Log(zslg_log::LogError::Codec(_))),
+            "unexpected error: {err:?}"
+        );
+        // Just under the cap still goes through.
+        sink.feed(full_snapshot_request(7 * 1024 * 1024))
+            .await
+            .expect("under the cap");
+    }
+
+    struct NullClock;
+    impl zslg_time::Clock for NullClock {
+        fn now(&self) -> Hlc {
+            Hlc(1)
+        }
+        fn integrate(&self, peer: Hlc) -> Result<Hlc, zslg_time::Error> {
+            Ok(peer)
+        }
+        fn skew_against(&self, _peer: Hlc) -> std::time::Duration {
+            std::time::Duration::ZERO
+        }
     }
 
     #[test]

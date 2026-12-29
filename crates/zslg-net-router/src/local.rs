@@ -23,10 +23,10 @@ use tokio::sync::watch;
 
 use crossbeam_combinators::Channel;
 use futures::stream::BoxStream;
-use raft_kit::error::{InstallSnapshotError, RaftError};
+use raft_kit::alias::VoteOf;
+use raft_kit::error::{Fatal, RaftError};
 use raft_kit::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
 use zslg_consensus::NodeId;
 use zslg_consensus::{AddMemberOutcome, RaftMembership};
@@ -34,7 +34,7 @@ use zslg_consensus::{ConsensusError, RaftState, ReplicaStatus};
 use zslg_log::LogIndex;
 use zslg_log::{Replica, StampedWrite, WriteOutcome};
 use zslg_net::PeerAddr;
-use zslg_raft::TypeConfig;
+use zslg_raft::{FullSnapshot, TypeConfig};
 
 pub struct LocalReplicaClient {
     replica: Arc<dyn Replica>,
@@ -88,22 +88,23 @@ impl RaftConsensus for LocalReplicaClient {
     async fn append_entries(
         &self,
         rpc: AppendEntriesRequest<TypeConfig>,
-    ) -> Result<AppendEntriesResponse<NodeId>, RaftError<NodeId>> {
+    ) -> Result<AppendResult<TypeConfig>, RaftError<TypeConfig>> {
         self.raft.append_entries(rpc).await
     }
 
     async fn vote(
         &self,
-        rpc: VoteRequest<NodeId>,
-    ) -> Result<VoteResponse<NodeId>, RaftError<NodeId>> {
+        rpc: VoteRequest<TypeConfig>,
+    ) -> Result<VoteResponse<TypeConfig>, RaftError<TypeConfig>> {
         self.raft.vote(rpc).await
     }
 
-    async fn install_snapshot(
+    async fn full_snapshot(
         &self,
-        rpc: InstallSnapshotRequest<TypeConfig>,
-    ) -> Result<InstallSnapshotResponse<NodeId>, RaftError<NodeId, InstallSnapshotError>> {
-        self.raft.install_snapshot(rpc).await
+        vote: VoteOf<TypeConfig>,
+        snapshot: FullSnapshot,
+    ) -> Result<SnapshotResponse<TypeConfig>, Fatal<TypeConfig>> {
+        self.raft.full_snapshot(vote, snapshot).await
     }
 
     async fn add_member(

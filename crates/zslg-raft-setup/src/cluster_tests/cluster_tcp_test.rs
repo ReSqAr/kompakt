@@ -24,10 +24,9 @@ use zslg_consensus::ReplicaMembership;
 use zslg_net::Router;
 
 use raft_kit::Config;
-use raft_kit::storage::Adaptor;
 
-use crate::RaftNode;
 use crate::testing::fast_raft_config as raft_config;
+use crate::{Raft, RaftNode};
 use shutdown::Shutdown;
 use zslg_consensus::NodeId;
 use zslg_consensus::RaftStateHandle;
@@ -36,7 +35,6 @@ use zslg_hlc_clock::HlcClock;
 use zslg_net::PeerAddr;
 use zslg_net_fake::ReadyReplica;
 use zslg_net_setup::{LocalReplicaClient, RemoteRouter, RpcServerConfig, SocketOpts};
-use zslg_raft::Raft;
 use zslg_raft::membership_map;
 use zslg_raft_rpc::NetworkFactory;
 
@@ -66,8 +64,7 @@ async fn build_node(node_id: NodeId, raft_config: Arc<Config>) -> ClusterNode {
     )
     .await
     .expect("open raft storage");
-    let (log_store, state_handle): (Adaptor<_, _>, Adaptor<_, _>) = storage.into_adaptor();
-    let raft = Raft::new(node_id, raft_config, factory, log_store, state_handle)
+    let raft = Raft::new(node_id, raft_config, factory, storage.clone(), storage)
         .await
         .expect("Raft::new");
 

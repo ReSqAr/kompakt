@@ -100,6 +100,39 @@ impl std::fmt::Display for PeerAddr {
     }
 }
 
+/// The wire between nodes.
+#[derive(Debug, Clone, PartialEq, Error, Serialize, Deserialize)]
+pub enum NetError {
+    /// RPC transport failure.
+    #[error("rpc error: {0}")]
+    Rpc(String),
+}
+
+impl NetError {
+    /// A stable, low-cardinality label naming the variant — for metric labels
+    /// and structured logging. Keep these strings stable; they are a metric
+    /// label dimension.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Rpc(_) => "rpc",
+        }
+    }
+}
+
+/// Adapt any displayable error into [`NetError::Rpc`], prefixed with what was being done.
+pub trait ToRpc<T> {
+    /// # Errors
+    /// The original error, rendered into a [`NetError::Rpc`] with `context`.
+    fn to_rpc(self, context: &str) -> Result<T, NetError>;
+}
+
+impl<T, E: std::fmt::Display> ToRpc<T> for Result<T, E> {
+    fn to_rpc(self, context: &str) -> Result<T, NetError> {
+        self.map_err(|e| NetError::Rpc(format!("{context}: {e}")))
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -158,38 +191,5 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("resolve"));
-    }
-}
-
-/// The wire between nodes.
-#[derive(Debug, Clone, PartialEq, Error, Serialize, Deserialize)]
-pub enum NetError {
-    /// RPC transport failure.
-    #[error("rpc error: {0}")]
-    Rpc(String),
-}
-
-impl NetError {
-    /// A stable, low-cardinality label naming the variant — for metric labels
-    /// and structured logging. Keep these strings stable; they are a metric
-    /// label dimension.
-    #[must_use]
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::Rpc(_) => "rpc",
-        }
-    }
-}
-
-/// Adapt any displayable error into [`NetError::Rpc`], prefixed with what was being done.
-pub trait ToRpc<T> {
-    /// # Errors
-    /// The original error, rendered into a [`NetError::Rpc`] with `context`.
-    fn to_rpc(self, context: &str) -> Result<T, NetError>;
-}
-
-impl<T, E: std::fmt::Display> ToRpc<T> for Result<T, E> {
-    fn to_rpc(self, context: &str) -> Result<T, NetError> {
-        self.map_err(|e| NetError::Rpc(format!("{context}: {e}")))
     }
 }

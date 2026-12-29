@@ -624,7 +624,7 @@ pub(crate) async fn full_vocabulary_smoke_script_holds_the_battery() {
 /// # The election window is a floor, not a speed dial
 ///
 /// `election_min_ms` here is 600, not the 150 the other `config_for` callers
-/// use, and both of openraft 0.9.24's undocumented couplings to
+/// use, and both of openraft 0.9.24 (not re-measured on 0.10)'s undocumented couplings to
 /// `heartbeat_interval` are why. `config_for` derives that interval as
 /// `election_min / 4`, and openraft spends the same number twice:
 ///

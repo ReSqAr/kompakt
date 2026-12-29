@@ -12,14 +12,15 @@ use std::time::Duration;
 use zslg_consensus::ConsensusError;
 use zslg_consensus::{MembershipGate, RaftLeadership, StateReplicator};
 use zslg_net::NetError;
-use zslg_raft::RaftConsensus;
+use zslg_raft::{FullSnapshot, NodeStateMachine, RaftConsensus};
 
 use futures::FutureExt as _;
 
-use raft_kit::error::{InstallSnapshotError, RaftError};
+use raft_kit::WatchReceiver as _;
+use raft_kit::alias::VoteOf;
+use raft_kit::error::{Fatal, RaftError};
 use raft_kit::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
 use tracing::info;
 
@@ -30,16 +31,16 @@ use zslg_consensus::ToRaft;
 use zslg_net::ServerName;
 use zslg_raft::{FencedStateWrite, NodeInfo, RaftResponse};
 
-pub struct RaftNode {
-    inner: raft_kit::Raft<zslg_raft::TypeConfig>,
+pub struct RaftNode<SM: NodeStateMachine> {
+    inner: raft_kit::Raft<zslg_raft::TypeConfig, SM>,
     gate: Arc<dyn MembershipGate>,
     client_write_timeout: std::time::Duration,
 }
 
-impl RaftNode {
+impl<SM: NodeStateMachine> RaftNode<SM> {
     #[must_use]
     pub fn new(
-        inner: raft_kit::Raft<zslg_raft::TypeConfig>,
+        inner: raft_kit::Raft<zslg_raft::TypeConfig, SM>,
         gate: Arc<dyn MembershipGate>,
         client_write_timeout: std::time::Duration,
     ) -> Self {
@@ -51,7 +52,7 @@ impl RaftNode {
     }
 
     #[must_use]
-    pub fn inner(&self) -> &raft_kit::Raft<zslg_raft::TypeConfig> {
+    pub fn inner(&self) -> &raft_kit::Raft<zslg_raft::TypeConfig, SM> {
         &self.inner
     }
 
@@ -68,7 +69,7 @@ impl RaftNode {
         let members: BTreeSet<NodeId> = self
             .inner
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
             .membership()
             .voter_ids()
@@ -86,33 +87,34 @@ impl RaftNode {
     }
 }
 
-impl zslg_raft::RaftMetricsSource for RaftNode {
-    fn metrics(&self) -> tokio::sync::watch::Receiver<raft_kit::RaftMetrics<NodeId, NodeInfo>> {
+impl<SM: NodeStateMachine> zslg_raft::RaftMetricsSource for RaftNode<SM> {
+    fn metrics(&self) -> zslg_raft::MetricsReceiver {
         self.inner.metrics()
     }
 }
 
 #[async_trait::async_trait]
-impl RaftConsensus for RaftNode {
+impl<SM: NodeStateMachine> RaftConsensus for RaftNode<SM> {
     async fn append_entries(
         &self,
         rpc: AppendEntriesRequest<zslg_raft::TypeConfig>,
-    ) -> Result<AppendEntriesResponse<NodeId>, RaftError<NodeId>> {
+    ) -> Result<AppendResult<zslg_raft::TypeConfig>, RaftError<zslg_raft::TypeConfig>> {
         self.inner.append_entries(rpc).await
     }
 
     async fn vote(
         &self,
-        rpc: VoteRequest<NodeId>,
-    ) -> Result<VoteResponse<NodeId>, RaftError<NodeId>> {
+        rpc: VoteRequest<zslg_raft::TypeConfig>,
+    ) -> Result<VoteResponse<zslg_raft::TypeConfig>, RaftError<zslg_raft::TypeConfig>> {
         self.inner.vote(rpc).await
     }
 
-    async fn install_snapshot(
+    async fn full_snapshot(
         &self,
-        rpc: InstallSnapshotRequest<zslg_raft::TypeConfig>,
-    ) -> Result<InstallSnapshotResponse<NodeId>, RaftError<NodeId, InstallSnapshotError>> {
-        self.inner.install_snapshot(rpc).await
+        vote: VoteOf<zslg_raft::TypeConfig>,
+        snapshot: FullSnapshot,
+    ) -> Result<SnapshotResponse<zslg_raft::TypeConfig>, Fatal<zslg_raft::TypeConfig>> {
+        self.inner.install_full_snapshot(vote, snapshot).await
     }
 
     async fn add_member(
@@ -124,7 +126,7 @@ impl RaftConsensus for RaftNode {
             self.gate.admit(new_node_id, &peer_addr)?;
 
             let start = tokio::time::Instant::now();
-            let metrics = self.inner.metrics().borrow().clone();
+            let metrics = self.inner.metrics().borrow_watched().clone();
 
             if metrics.current_leader != Some(metrics.id) {
                 return Err(Error::Consensus(ConsensusError::Raft(format!(
@@ -168,7 +170,7 @@ impl RaftConsensus for RaftNode {
 
             let t0 = tokio::time::Instant::now();
             self.inner
-                .add_learner(new_node_id, NodeInfo::from(peer_addr), true)
+                .add_learner(new_node_id, NodeInfo(peer_addr), true)
                 .boxed()
                 .await
                 .to_raft("add_learner")?;
@@ -178,7 +180,7 @@ impl RaftConsensus for RaftNode {
             let mut change_retries: u32 = 0;
             loop {
                 // Re-check leadership on each iteration — may have been demoted.
-                let metrics = self.inner.metrics().borrow().clone();
+                let metrics = self.inner.metrics().borrow_watched().clone();
                 if metrics.current_leader != Some(metrics.id) {
                     return Err(Error::Consensus(ConsensusError::Raft(format!(
                         "add_member: lost leadership during membership change (current leader: {:?})",
@@ -229,15 +231,15 @@ impl RaftConsensus for RaftNode {
 // ── RaftLeadership (leader queries + membership remove) ─────────────────
 
 #[async_trait::async_trait]
-impl RaftLeadership for RaftNode {
+impl<SM: NodeStateMachine> RaftLeadership for RaftNode<SM> {
     fn current_leader(&self) -> Option<NodeId> {
-        self.inner.metrics().borrow().current_leader
+        self.inner.metrics().borrow_watched().current_leader
     }
 
     fn voter_ids(&self) -> BTreeSet<NodeId> {
         self.inner
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
             .membership()
             .voter_ids()
@@ -247,7 +249,7 @@ impl RaftLeadership for RaftNode {
     fn voter_server_names(&self) -> Vec<(NodeId, ServerName)> {
         self.inner
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
             .nodes()
             .map(|(id, info)| (*id, info.server_name.clone()))
@@ -259,7 +261,7 @@ impl RaftLeadership for RaftNode {
         node_id: zslg_consensus::NodeId,
     ) -> Result<(), zslg_consensus::Error> {
         async {
-            let metrics = self.inner.metrics().borrow().clone();
+            let metrics = self.inner.metrics().borrow_watched().clone();
             let members: BTreeSet<NodeId> = metrics
                 .membership_config
                 .membership()
@@ -280,7 +282,7 @@ impl RaftLeadership for RaftNode {
 // ── StateReplicator (fenced cluster-state write) ─────────────────────────
 
 #[async_trait::async_trait]
-impl StateReplicator for RaftNode {
+impl<SM: NodeStateMachine> StateReplicator for RaftNode<SM> {
     async fn replicate_state(
         &self,
         state: zslg_consensus::ReplicatedRaftState,
@@ -329,7 +331,7 @@ impl StateReplicator for RaftNode {
 }
 
 #[async_trait::async_trait]
-impl zslg_raft::ClusterBootstrap for RaftNode {
+impl<SM: NodeStateMachine> zslg_raft::ClusterBootstrap for RaftNode<SM> {
     async fn initialize(
         &self,
         members: std::collections::BTreeMap<NodeId, NodeInfo>,

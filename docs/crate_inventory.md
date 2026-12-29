@@ -104,7 +104,7 @@ Workspace-internal dependencies only; "dev" lists edges that exist only for test
 | `zslg-peers` | zslg-consensus, zslg-net | — |
 | `zslg-raft-node` | error-union, metrics-kit, raft-kit, zslg-consensus, zslg-error, zslg-lifecycle-types, zslg-log, zslg-net, zslg-raft, zslg-snapshot, zslg-time | — |
 | `zslg-raft-rpc` | raft-kit, zslg-consensus, zslg-net, zslg-raft | — |
-| `zslg-raft-startup` | backoff-kit, error-union, metrics-kit, shutdown, zslg-consensus, zslg-error, zslg-lifecycle-types, zslg-log, zslg-net, zslg-quorum-read, zslg-raft, zslg-snapshot, zslg-time | — |
+| `zslg-raft-startup` | backoff-kit, error-union, metrics-kit, raft-kit, shutdown, zslg-consensus, zslg-error, zslg-lifecycle-types, zslg-log, zslg-net, zslg-quorum-read, zslg-raft, zslg-snapshot, zslg-time | — |
 | `zslg-raft-state` | metrics-kit, raft-kit, zslg-consensus, zslg-raft, zslg-time | — |
 | `zslg-raft-storage` | error-union, metrics-kit, raft-kit, rocksdb-kit, zslg-consensus, zslg-error, zslg-lifecycle-types, zslg-log, zslg-net, zslg-raft, zslg-snapshot, zslg-time | bytesize |
 | `zslg-raft-tracker` | backoff-kit, error-union, shutdown, zslg-consensus, zslg-error, zslg-lifecycle-types, zslg-log, zslg-net, zslg-snapshot, zslg-time | — |
