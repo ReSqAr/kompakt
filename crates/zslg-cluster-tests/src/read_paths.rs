@@ -38,27 +38,42 @@ use zslg::{LearnerNode, WriterNode, WriterNodeConfig};
 use zslg_consensus::NodeId;
 use zslg_log::{DataId, StableLogEvent};
 
-/// Poll a node's unstable tail until an entry with exactly this payload shows up.
-async fn unstable_tail_has(
+/// Write `payload` until `reader`'s unstable tail shows it. Returns the entry
+/// it found there and every write that was acknowledged.
+///
+/// An entry is in the tail only until a snapshot covers it, which may happen
+/// between two looks. So one that is not found soon is written again.
+async fn write_until_in_unstable_tail(
+    writer: &Arc<dyn zslg_log::Writer>,
     reader: &Arc<dyn zslg_log::Reader>,
     payload: &Bytes,
     within: Duration,
-) -> DataId {
-    tokio::time::timeout(within, async {
+) -> (DataId, Vec<DataId>) {
+    let mut acked = Vec::new();
+    let found = tokio::time::timeout(within, async {
         loop {
-            let mut stream = reader.unstable_tail().into_test_stream();
-            while let Some(item) = stream.next().await {
-                if let Ok(d) = item
-                    && d.blob == *payload
-                {
-                    return d.data_id;
+            let id = writer
+                .write(payload.clone())
+                .await
+                .expect("quorum write succeeds");
+            acked.push(id);
+            for _ in 0..20 {
+                let mut stream = reader.unstable_tail().into_test_stream();
+                while let Some(item) = stream.next().await {
+                    if let Ok(d) = item
+                        && d.blob == *payload
+                    {
+                        return d.data_id;
+                    }
                 }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .expect("written entry never appeared in the unstable tail")
+    .expect("written entry never appeared in the unstable tail");
+    assert!(acked.contains(&found), "{found:?} is none of {acked:?}");
+    (found, acked)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -91,14 +106,8 @@ async fn every_read_path_sees_the_writes() {
     .await
     .expect("writer start");
     let external = Bytes::from_static(b"from-external-writer");
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        writer_node.writer().write(external.clone()),
-    )
-    .await
-    .expect("write did not time out")
-    .expect("quorum write succeeds");
-    let id = unstable_tail_has(
+    let (id, _) = write_until_in_unstable_tail(
+        &writer_node.writer(),
         &cluster.node(any_id).reader(),
         &external,
         Duration::from_secs(20),
@@ -119,13 +128,13 @@ async fn every_read_path_sees_the_writes() {
         .expect("learner start");
 
     let payload = Bytes::from_static(b"read-paths");
-    let acked_id = cluster
-        .node(any_id)
-        .writer()
-        .write(payload.clone())
-        .await
-        .expect("quorum write succeeds");
-    let id = unstable_tail_has(&learner.reader(), &payload, Duration::from_secs(60)).await;
+    let (id, acked) = write_until_in_unstable_tail(
+        &cluster.node(any_id).writer(),
+        &learner.reader(),
+        &payload,
+        Duration::from_secs(60),
+    )
+    .await;
     assert_eq!(
         id.source_node(),
         any_id,
@@ -173,6 +182,7 @@ async fn every_read_path_sees_the_writes() {
         assert_eq!(found.blob.as_ref(), payload.as_ref());
     }
 
-    let _ = assert_cluster_invariants_with_acks(&cluster, &[(acked_id, payload)]).await;
+    let acked: Vec<_> = acked.into_iter().map(|id| (id, payload.clone())).collect();
+    let _ = assert_cluster_invariants_with_acks(&cluster, &acked).await;
     cluster.shutdown().await.expect("clean shutdown");
 }
