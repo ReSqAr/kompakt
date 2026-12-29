@@ -174,6 +174,11 @@ impl RocksDBStore {
     }
 }
 
+/// How many files this process may hold open, if there is a limit.
+fn file_limit() -> Option<u64> {
+    rustix::process::getrlimit(rustix::process::Resource::Nofile).current
+}
+
 fn db_options(config: &StoreConfig) -> Result<(Options, Cache), Error> {
     let cache = Cache::new_lru_cache(config.memory.as_usize().map_err(zslg::Error::from)?);
     let wbm = WriteBufferManager::new_write_buffer_manager_with_cache(
@@ -188,7 +193,7 @@ fn db_options(config: &StoreConfig) -> Result<(Options, Cache), Error> {
     opts.set_write_buffer_manager(&wbm);
     opts.set_max_background_jobs(config.background_jobs());
     opts.set_max_total_wal_size(config.max_total_wal_bytes());
-    opts.set_max_open_files(config.open_files());
+    opts.set_max_open_files(config.open_files(file_limit()));
 
     opts.set_atomic_flush(true);
     opts.set_wal_recovery_mode(DBRecoveryMode::TolerateCorruptedTailRecords);

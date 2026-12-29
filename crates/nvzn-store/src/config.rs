@@ -7,6 +7,12 @@ const BACKGROUND_JOBS: i32 = 2;
 const WRITE_BUFFERS_PER_CF: u64 = 2;
 const MIN_WRITE_BUFFER_BYTES: u64 = 64 * 1024;
 const MEMTABLE_SHARE_PERCENT: u64 = 40;
+/// The share of [`StoreConfig::memory`] that pays for one open SST file, unless
+/// configured. A file costs some 6 KiB outside that budget, so all of them add a
+/// few percent to it; a file that is not open costs a dozen system calls and
+/// four reads whenever a row in it is wanted.
+const MEMORY_PER_OPEN_FILE: u64 = 256 * 1024;
+const OPEN_FILES: std::ops::RangeInclusive<u64> = 16..=4096;
 const RETIRE_SWEEP_DEFAULT: Duration = Duration::from_secs(60 * 60);
 
 const DEFAULT_MEMORY: ByteSize = ByteSize::from_mib(256);
@@ -41,6 +47,9 @@ pub struct StoreConfig {
     pub target_file_size: Option<ByteSize>,
     pub max_total_wal: Option<ByteSize>,
     pub max_background_jobs: Option<i32>,
+    /// SST files the engine keeps open; -1 is all of them. Reading a row from
+    /// one that is not open opens it first. `None` derives it from `memory` and
+    /// the process's file limit: see [`Self::open_files`].
     pub max_open_files: Option<i32>,
     pub retire_sweep: Option<Duration>,
 }
@@ -106,18 +115,22 @@ impl StoreConfig {
         self.max_background_jobs.unwrap_or(BACKGROUND_JOBS)
     }
 
+    /// `process_limit` is how many files the process may hold open, if there is
+    /// a limit. The engine gets half of it at most: running out fails whatever
+    /// asks next, a socket or another store as well as this one.
     #[must_use]
-    pub fn open_files(&self) -> i32 {
+    pub fn open_files(&self, process_limit: Option<u64>) -> i32 {
         if let Some(explicit) = self.max_open_files {
             return explicit;
         }
-        let scaled = self
+        let files = self
             .memory
             .as_u64()
-            .checked_div(2 * 1024 * 1024)
+            .checked_div(MEMORY_PER_OPEN_FILE)
             .unwrap_or(0)
-            .clamp(16, 512);
-        i32::try_from(scaled).unwrap_or(64)
+            .min(process_limit.unwrap_or(u64::MAX) / 2)
+            .clamp(*OPEN_FILES.start(), *OPEN_FILES.end());
+        i32::try_from(files).unwrap_or(i32::MAX)
     }
 
     #[must_use]
@@ -280,6 +293,16 @@ mod tests {
 
         c.write_buffer = Some(ByteSize::from_mib(7));
         assert_eq!(c.write_buffer_bytes(cfs), ByteSize::from_mib(7).as_u64());
+
+        assert_eq!(c.open_files(None), 4096);
+        c.memory = ByteSize::from_mib(256);
+        assert_eq!(c.open_files(None), 1024);
+        assert_eq!(c.open_files(Some(1_048_576)), 1024);
+        assert_eq!(c.open_files(Some(1024)), 512, "half of what there is");
+        c.memory = ByteSize::from_mib(1);
+        assert_eq!(c.open_files(Some(1024)), 16);
+        c.max_open_files = Some(-1);
+        assert_eq!(c.open_files(Some(1024)), -1);
 
         // A sub-second sweep must not truncate to "disabled".
         c.retire_sweep = Some(Duration::from_millis(500));
