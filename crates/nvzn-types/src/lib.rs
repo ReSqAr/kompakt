@@ -127,6 +127,8 @@ pub enum Error {
         type_name: &'static str,
         pid: ProjectionId,
     },
+    #[error("a probe reads nothing: it only notes which rows a fold would read")]
+    ReadRefused,
     #[error(transparent)]
     Zslg(#[from] zslg::Error),
     #[error("subscription for dispatcher was aborted")]

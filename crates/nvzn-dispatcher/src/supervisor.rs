@@ -209,6 +209,8 @@ impl Dispatcher {
             fold_state,
             subscribers,
             fold_commit,
+            pending: Default::default(),
+            ahead: Default::default(),
         }
     }
 }

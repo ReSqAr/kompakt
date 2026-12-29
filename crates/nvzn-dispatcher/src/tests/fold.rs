@@ -532,3 +532,154 @@ async fn an_upstream_cancel_stops_an_idle_fold_and_cancels_its_subscribers() {
     );
     drop(log);
 }
+
+/// How often a user was pinged. Its `next` relies on what the log guarantees:
+/// a ping follows its user, so a missing row can only be the store's lie.
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq)]
+struct Pings {
+    id: UserId,
+    count: u64,
+}
+
+impl crate::Projection for Pings {
+    type Event<'a> = event::UserEvent<'a>;
+    const TYPE_ID: crate::ProjectionTypeId = crate::ProjectionTypeId::from_string_hash("Pings", 0);
+
+    fn id(&self) -> Ref<Self> {
+        Ref::new(self.id.into())
+    }
+
+    fn next(
+        event: &event::UserEvent,
+        view: &crate::View<'_>,
+    ) -> Result<Vec<crate::Write<Self>>, Error> {
+        let (id, count) = match event {
+            event::UserEvent::NewUser(n) => match view.get::<Self>(Ref::new(n.id.into()))? {
+                Some(_) => return Ok(Vec::new()),
+                None => (n.id, 0),
+            },
+            event::UserEvent::Pinged(p) => {
+                let row = view.get::<Self>(Ref::new(p.id.into()))?;
+                (p.id, row.expect("pinged before it was created").count + 1)
+            }
+        };
+        crate::Write::set(Self { id, count })
+    }
+}
+
+/// Entries of one to three events over a few rows, so that a burst reads and
+/// writes the same row many times.
+fn random_entries(entries: usize) -> Vec<Vec<event::Event>> {
+    let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut draw = |below: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        u128::from(x % below)
+    };
+    let mut users = 1;
+    let mut log = vec![vec![new_user(0, "first")]];
+    while log.len() < entries {
+        let mut events = Vec::new();
+        for _ in 0..=draw(3) {
+            events.push(match draw(10) {
+                0 => {
+                    let id = draw(40);
+                    // Users are made in order, so whoever is pinged exists.
+                    users = users.max((id + 1).min(users + 1));
+                    new_user(id.min(users - 1), "again")
+                }
+                1..=5 => event::Event::Pinged(testing::PingedV1 {
+                    id: UserId(draw(u64::try_from(users).unwrap())),
+                    ts: draw(1000),
+                }),
+                6..=8 => event::Event::NewTodo(testing::NewTodoV1 {
+                    id: TodoId(draw(60)),
+                    user_id: UserId(draw(40)),
+                    title: "t".repeat(usize::try_from(draw(50)).unwrap()),
+                }),
+                _ => event::Event::TodoDeleted(testing::TodoDeletedV1 {
+                    id: TodoId(draw(60)),
+                }),
+            });
+        }
+        log.push(events);
+    }
+    log
+}
+
+/// Every row and every index entry of the three projections.
+fn dump(store: &Arc<dyn Store>) -> (Vec<(crate::ProjectionId, Bytes)>, Vec<crate::ProjectionId>) {
+    use crate::Projection;
+    let txn = store.read().unwrap();
+    let mut rows = Vec::new();
+    for ptid in [User::TYPE_ID, Todo::TYPE_ID, Pings::TYPE_ID] {
+        rows.extend(txn.scan_raw(tenant_id(), ptid).map(|row| {
+            let (_, pid, row) = row.unwrap();
+            (pid, row)
+        }));
+    }
+    let index = (0..40).flat_map(|user| {
+        let by_user = crate::IndexId::from_u32(1);
+        txn.scan_index(tenant_id(), Todo::TYPE_ID, by_user, UserId(user).into())
+            .collect::<Vec<_>>()
+    });
+    let index = index.collect::<Result<_, _>>().unwrap();
+    (rows, index)
+}
+
+/// Fetching a burst's rows ahead changes what the reads cost, never what they
+/// answer: folding bursts, with commits that end in the middle of one, gives
+/// the state that folding one entry at a time gives.
+#[tokio::test]
+async fn a_burst_folds_to_what_its_entries_fold_to_one_at_a_time() {
+    // With a watermark each, as many as fit the test log's replay.
+    let entries = random_entries(1500);
+
+    let one_at_a_time = inmemory();
+    let mut manager = crate::ProjectorManager::<event::Event>::new(tenant());
+    manager.register::<User>().unwrap();
+    manager.register::<Todo>().unwrap();
+    manager.register::<Pings>().unwrap();
+    for entry in &entries {
+        let mut txn = one_at_a_time.write().unwrap();
+        for event in entry {
+            nvzn_projector::fold_event(&manager.projectors, tenant(), event, &mut txn).unwrap();
+        }
+        txn.commit(crate::Watermark::default()).unwrap();
+    }
+    let expected = dump(&one_at_a_time);
+    assert!(expected.0.len() > 100, "{} rows", expected.0.len());
+
+    // Less than an entry, a part of a burst, more than a burst.
+    for fold_commit in [1, 4 * 1024, 64 * 1024 * 1024] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::StoreConfig::new(dir.path());
+        let store: Arc<dyn Store> =
+            Arc::new(nvzn_store_rocksdb::RocksDBStore::new(&config).unwrap());
+        let mut log = TestLog::new();
+        let mut dispatcher = Dispatcher::from_db(
+            store.clone(),
+            log.writer(),
+            log.reader(),
+            FLUSH_INTERVAL,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        dispatcher.fold_commit = fold_commit;
+        let mut manager = dispatcher.new_handler::<event::Event>(tenant());
+        manager.register::<User>().unwrap();
+        manager.register::<Todo>().unwrap();
+        manager.register::<Pings>().unwrap();
+        let (_writer, _reader) = manager.finalise().unwrap();
+        for entry in &entries {
+            log.append(payload(tenant_id(), entry));
+        }
+        let syncer = dispatcher.syncer();
+        let handle = dispatcher.finalise().await.unwrap();
+        syncer.sync().await.unwrap();
+        assert_eq!(dump(&store), expected, "commits of {fold_commit} bytes");
+        stop(&log, handle).await;
+    }
+}

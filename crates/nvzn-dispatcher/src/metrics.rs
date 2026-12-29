@@ -32,7 +32,8 @@ metrics!(pub "nvzn_", dispatcher; {
                wall-clock terms.";
     custom fold_batches_total FOLD_BATCHES_TOTAL "fold_batches_total" Counter None
         "Batches committed by the fold loop. One batch is one store transaction \
-               covering whole log entries until it holds `fold_commit` bytes of writes.";
+               covering whole log entries until it holds `fold_commit` bytes of writes \
+               or the entries that were ready are folded.";
     custom fold_batch_seconds FOLD_BATCH_SECONDS "fold_batch_seconds" Histogram Seconds
         "Time to fold and commit one batch: decode, project, and commit.";
     custom fold_batch_entries FOLD_BATCH_ENTRIES "fold_batch_entries" Histogram Count

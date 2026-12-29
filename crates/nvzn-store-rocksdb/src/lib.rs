@@ -6,7 +6,7 @@ pub mod metrics;
 mod store_tests;
 
 use bytes::Bytes;
-use nvzn_projection::{ArcReadTransaction, ReadTransaction, Rows, Watermark};
+use nvzn_projection::{ArcReadTransaction, ReadTransaction, RowKey, Rows, Watermark};
 use nvzn_store::{CommitBatch, ConfigHash, IndexAction, Store, StoreConfig, WriteTransactionImpl};
 use nvzn_types::{
     APP_ID_LEN, Error, INDEX_ID_LEN, IndexId, PROJECTION_ID_LEN, PROJECTION_TYPE_ID_LEN,
@@ -537,6 +537,23 @@ impl<'a> ReadTransaction for RocksDBReadTransaction<'a> {
             .get_cf(self.store_cf, encode_store_key(tenant_id, ptid, pid))?;
         let b = b.map(Bytes::from);
         Ok(b)
+    }
+
+    fn get_many_raw(&self, keys: &[RowKey]) -> Result<Vec<Option<Bytes>>, Error> {
+        let encoded: Vec<_> = keys
+            .iter()
+            .map(|&(tenant_id, ptid, pid)| encode_store_key(tenant_id, ptid, pid))
+            .collect();
+        self.db
+            .batched_multi_get_cf_opt(
+                self.store_cf,
+                &encoded,
+                encoded.is_sorted(),
+                &self.pinned(ReadOptions::default()),
+            )
+            .into_iter()
+            .map(|row| Ok(row?.map(|b| Bytes::copy_from_slice(&b))))
+            .collect()
     }
 
     fn scan_raw(

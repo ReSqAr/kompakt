@@ -50,6 +50,11 @@ pub trait Projection:
     /// and stops the fold. An event that is irrelevant or invalid is
     /// `Ok(vec![])`: events live in the log forever, so an `Err` on one would
     /// halt the fold again at every restart.
+    ///
+    /// It runs more often than its event is folded: before a burst of events,
+    /// the fold runs them over a `view` that refuses every read, to learn which
+    /// rows to fetch, and throws the result away. So pass a failed read on, and
+    /// do nothing but compute.
     fn next(event: &Self::Event<'_>, view: &View<'_>) -> Result<Vec<Write<Self>>, Error>;
 
     fn encode(&self) -> Result<Vec<u8>, Error> {

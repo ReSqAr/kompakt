@@ -42,6 +42,9 @@ impl Watermark {
     }
 }
 
+/// What a row is stored under.
+pub type RowKey = (TenantId, ProjectionTypeId, ProjectionId);
+
 pub trait ReadTransaction: Send + Sync {
     fn watermark(&self) -> Result<Watermark, Error>;
     fn get_raw(
@@ -50,6 +53,14 @@ pub trait ReadTransaction: Send + Sync {
         ptid: ProjectionTypeId,
         pid: ProjectionId,
     ) -> Result<Option<Bytes>, Error>;
+    /// The rows under `keys`, in the order of `keys`: what one
+    /// [`get_raw`](Self::get_raw) per key answers, for a store that can do it
+    /// in one read.
+    fn get_many_raw(&self, keys: &[RowKey]) -> Result<Vec<Option<Bytes>>, Error> {
+        keys.iter()
+            .map(|&(tenant_id, ptid, pid)| self.get_raw(tenant_id, ptid, pid))
+            .collect()
+    }
     fn scan_raw(
         &self,
         tenant_id: TenantId,

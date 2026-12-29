@@ -33,6 +33,7 @@ pub(crate) use nvzn_types::ProjectionId;
 pub(crate) use nvzn_types::StopReason;
 pub(crate) use nvzn_types::{Encoder, EventSet, EventWriter, SubEventOf, WithWireFormat, subset};
 
+mod ahead;
 mod fold;
 mod reader;
 mod registration;

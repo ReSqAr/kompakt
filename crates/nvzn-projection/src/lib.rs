@@ -13,7 +13,7 @@ mod view;
 
 pub use projection::{AnyIndex, Index, Indices, Projection, Ref, Write};
 pub use read::{
-    ArcReadTransaction, ReadTransaction, ReadTransactionExt, Row, Rows, Watermark,
+    ArcReadTransaction, ReadTransaction, ReadTransactionExt, Row, RowKey, Rows, Watermark,
     reference_not_found,
 };
 pub use view::View;

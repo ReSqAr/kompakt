@@ -36,6 +36,13 @@ pub trait WriteTransaction: ReadTransaction {
         p: ProjectionId,
         q: ProjectionId,
     ) -> Result<(), Error>;
+
+    /// Whether this transaction is only run to learn which rows a fold would
+    /// read. Every read of it fails, so a failed read is no reason to stop:
+    /// the next projection and the next write have rows of their own to name.
+    fn is_probe(&self) -> bool {
+        false
+    }
 }
 
 pub trait WriteTransactionExt: WriteTransaction {
