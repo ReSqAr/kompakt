@@ -5,7 +5,19 @@
 //! Tokio is kept out of the writer→replica hot path. Once adopted, the socket is
 //! a blocking `std::net::TcpStream` driven by two loops, and the replica write is
 //! opened **once** for the connection — so a write costs a channel send, not an
-//! async dispatch plus per-write setup:
+//! async dispatch plus per-write setup.
+//!
+//! A replica that offers [`DirectWrite`](zslg_log::DirectWrite), as this node's
+//! own does, is called by the reader itself. The writer sees only answers, and
+//! is woken once per committed batch:
+//!
+//! ```text
+//!   socket ──> reader loop ── submit ──> replica's flush loop ── commits ──┐
+//!                   └── refused, or out of clock skew ──> answers ─────────┤
+//!   socket <── writer loop <───────────────────────────────────────────────┘
+//! ```
+//!
+//! Any other takes its writes and returns its outcomes on channels:
 //!
 //! ```text
 //!               ┌── reader loop ──> data_ch ──┐
@@ -16,10 +28,9 @@
 //!   socket <────┘  coalesces everything ready now into one flush
 //! ```
 //!
-//! Drift is the reason the two ingress channels merge rather than one path
-//! handling both: a frame whose HLC is out of skew must fail *only itself*, so it
-//! bypasses the replica and joins the outcome stream directly. Tearing the
-//! connection down instead would punish every concurrent write on it.
+//! Either way a frame whose HLC is out of skew must fail *only itself*, so it
+//! bypasses the replica and joins the outcomes directly. Tearing the connection
+//! down instead would punish every concurrent write on it.
 //!
 //! Both loops run on `spawn_blocking` rather than dedicated threads: the parked
 //! count is bounded by cluster fan-in (≈2 per inbound connection), far under the
@@ -67,6 +78,38 @@ pub(crate) async fn run_write(
             return;
         }
     };
+
+    if let Some(direct) = client.direct_write() {
+        // The reader gates and queues each write itself; the writer is woken
+        // by the flush loop alone, once per committed batch.
+        drop(client);
+        let (answer_tx, answer_rx) =
+            crossbeam_channel::bounded::<zslg_log::WriteOutcome>(WRITE_STREAM_CAPACITY);
+        let zslg_log::DirectWrite {
+            submit,
+            commits,
+            finish,
+        } = direct;
+        let reader =
+            tokio::task::spawn_blocking(move || direct_reader_loop(blk_recv, submit, &answer_tx));
+        let writer = tokio::task::spawn_blocking(move || {
+            direct_writer_loop(blk_sink, &commits, &answer_rx, finish);
+        });
+        let join = async move {
+            let _ = reader.await;
+            let _ = writer.await;
+        };
+        tokio::pin!(join);
+        tokio::select! {
+            () = cancel.cancelled() => {
+                let _ = raw.shutdown(std::net::Shutdown::Both);
+                join.await;
+            }
+            () = &mut join => {}
+        }
+        drop(raw);
+        return;
+    }
 
     let (data_tx, data_rx) = crossbeam_channel::bounded::<StampedWrite>(WRITE_STREAM_CAPACITY);
     let (drift_tx, drift_rx) =
@@ -128,6 +171,83 @@ fn reader_loop(
             }
             // A transport/decode error, a non-Write frame, or stream end.
             Some(Ok(_)) | Some(Err(_)) | None => return,
+        }
+    }
+}
+
+/// [`reader_loop`] for a [`DirectWrite`](zslg_log::DirectWrite): each write is
+/// gated and queued on this thread. Ending drops `submit`, which lets the
+/// commit channel disconnect once the in-flight writes are answered.
+fn direct_reader_loop(
+    mut recv: TcpFrameStream,
+    mut submit: Box<dyn FnMut(StampedWrite) -> Option<zslg_log::WriteOutcome> + Send>,
+    answers: &crossbeam_channel::Sender<zslg_log::WriteOutcome>,
+) {
+    loop {
+        match recv.next_frame_raw_blocking::<RpcRequest>() {
+            Some(Ok((RpcRequest::Replica(RpcReplicaRequest::Write { data }), drift))) => {
+                let answer = match drift {
+                    Some(drift_err) => Some(zslg_log::WriteOutcome::Failed {
+                        data_id: data.data_id,
+                        error: Error::from(drift_err).into(),
+                    }),
+                    None => submit(StampedWrite::now(*data)),
+                };
+                if let Some(answer) = answer
+                    && answers.send(answer).is_err()
+                {
+                    return;
+                }
+            }
+            Some(Ok(_)) | Some(Err(_)) | None => return,
+        }
+    }
+}
+
+/// [`writer_loop`] for a [`DirectWrite`](zslg_log::DirectWrite): one wake-up
+/// per burst of commits or refusals, everything ready coalesced into a flush.
+fn direct_writer_loop(
+    mut sink: TcpFrameSink,
+    commits: &crossbeam_channel::Receiver<zslg_log::Commit>,
+    answers: &crossbeam_channel::Receiver<zslg_log::WriteOutcome>,
+    mut finish: Box<dyn FnMut(zslg_log::Commit) -> zslg_log::WriteOutcome + Send>,
+) {
+    let never_commit = crossbeam_channel::never();
+    let never_answer = crossbeam_channel::never();
+    let (mut commits_open, mut answers_open) = (true, true);
+    while commits_open || answers_open {
+        let commits_rx = if commits_open { commits } else { &never_commit };
+        let answers_rx = if answers_open { answers } else { &never_answer };
+        let first = crossbeam_channel::select! {
+            recv(commits_rx) -> msg => match msg {
+                Ok(commit) => Some(finish(commit)),
+                Err(_) => { commits_open = false; None }
+            },
+            recv(answers_rx) -> msg => match msg {
+                Ok(answer) => Some(answer),
+                Err(_) => { answers_open = false; None }
+            },
+        };
+        let Some(first) = first else { continue };
+        if sink.feed_blocking(outcome_to_response(first)).is_err() {
+            return;
+        }
+        let mut fed = 1;
+        while fed < MAX_BATCH {
+            let next = match commits.try_recv() {
+                Ok(commit) => finish(commit),
+                Err(_) => match answers.try_recv() {
+                    Ok(answer) => answer,
+                    Err(_) => break,
+                },
+            };
+            if sink.feed_blocking(outcome_to_response(next)).is_err() {
+                return;
+            }
+            fed += 1;
+        }
+        if sink.flush_blocking().is_err() {
+            return;
         }
     }
 }

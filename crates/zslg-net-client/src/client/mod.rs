@@ -286,7 +286,19 @@ impl RpcClient {
         node_id: NodeId,
         input: Channel<StampedWrite, crossbeam_combinators::Finite>,
     ) -> Channel<Result<WriteOutcome, Error>, crossbeam_combinators::Infinite> {
-        self.streams.write(node_id, input)
+        self.streams.write(node_id, input, None)
+    }
+
+    /// [`write`](Self::write) with each outcome handed to `sink` on the
+    /// connection's reader thread; the returned channel carries only the end.
+    #[must_use]
+    pub fn write_into(
+        &self,
+        node_id: NodeId,
+        input: Channel<StampedWrite, crossbeam_combinators::Finite>,
+        sink: zslg_log::OutcomeSink,
+    ) -> Channel<Result<WriteOutcome, Error>, crossbeam_combinators::Infinite> {
+        self.streams.write(node_id, input, Some(sink))
     }
 
     /// Open a fresh connection for a subscribe stream: dial, send the

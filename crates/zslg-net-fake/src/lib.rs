@@ -37,6 +37,21 @@ impl Replica for ReplicaOnly {
         self.0.write(input)
     }
 
+    fn write_into(
+        &self,
+        input: Channel<StampedWrite, Finite>,
+        sink: zslg_log::OutcomeSink,
+    ) -> Result<
+        Channel<Result<WriteOutcome, zslg_log::Error>, Infinite>,
+        (Channel<StampedWrite, Finite>, zslg_log::OutcomeSink),
+    > {
+        self.0.write_into(input, sink)
+    }
+
+    fn direct_write(&self) -> Option<zslg_log::DirectWrite> {
+        self.0.direct_write()
+    }
+
     fn subscribe_from(&self, from: Option<LogIndex>) -> zslg_log::ReplicaStream {
         self.0.subscribe_from(from)
     }
