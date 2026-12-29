@@ -492,6 +492,9 @@ impl Cluster {
             zslg::ObjectStoreConfig::InMemory,
         )
         .expect("learner config");
+        // The cluster's own, like every node's: a store of its own would hold none
+        // of the snapshots the manifest names.
+        cfg.object_store = self.config.object_store.clone();
         cfg.startup_timeout = std::time::Duration::from_secs(60);
         cfg.quorum_read_timeout = std::time::Duration::from_secs(60);
         cfg
