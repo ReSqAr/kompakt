@@ -101,7 +101,7 @@ impl Node {
         let Some(id) = self.origin.as_ref().map(|o| o.stream) else {
             return;
         };
-        let hlc = self.clock.tick(self.now);
+        let hlc = self.clock.tick(self.wall);
         let entry = Entry { hlc, payload };
         let stream = self.streams.entry(id).or_insert_with(Stream::empty);
         stream.push(entry.clone());
@@ -132,16 +132,24 @@ impl Node {
         self.dirty = true;
     }
 
-    /// Where this node's own stream stands, if it writes one.
+    /// Where this node's own stream stands, if it writes one and may say so.
+    ///
+    /// Not before the view is on disk. What is said here binds the node for
+    /// the whole view, crashes included; one that crashed without the view
+    /// would enter it a second time, not knowing what it had closed, and
+    /// could stamp an entry below what its peers have handed out as stable.
     pub(crate) fn my_announce(&mut self) -> Option<Announce> {
-        let origin = self.origin.as_ref()?;
+        let origin = self
+            .origin
+            .as_ref()
+            .filter(|o| o.ready_gen <= self.durable_gen)?;
         let (id, commit) = (origin.stream, origin.commit);
         let stream = self.streams.entry(id).or_insert_with(Stream::empty);
         // Entries above the commit exist and are stamped at or above the
         // first of them; with none, every later one is stamped above now.
         let closed = match stream.get(commit.saturating_add(1)) {
             Some(next) => next.hlc.pred(),
-            None if commit >= stream.len => self.clock.tick(self.now),
+            None if commit >= stream.len => self.clock.tick(self.wall),
             None => stream.announce.closed,
         };
         stream.hear(Announce { commit, closed });
@@ -219,7 +227,7 @@ impl Node {
 
     fn ack(&mut self, stream: StreamId, durable: u64, out: &mut Vec<Effect>) {
         let mine = self.my_announce();
-        let now = self.clock.tick(self.now);
+        let now = self.clock.tick(self.wall);
         self.send(
             stream.origin,
             Msg::AppendAck {
@@ -320,16 +328,11 @@ impl Node {
     /// stream stands.
     pub(crate) fn ship(&mut self, log: &dyn LogRead, out: &mut Vec<Effect>) {
         let Some(announce) = self.my_announce() else {
+            // Without a stream there is nothing to tell. With one that may
+            // not speak yet, every peer is owed its first word anyway.
             self.dirty = false;
             return;
         };
-        if self
-            .origin
-            .as_ref()
-            .is_none_or(|o| o.ready_gen > self.durable_gen)
-        {
-            return;
-        }
         let Some(mut origin) = self.origin.take() else {
             return;
         };
@@ -365,7 +368,7 @@ impl Node {
                 .saturating_add(u64::try_from(entries.len()).unwrap_or(u64::MAX));
             peer.last_send = self.now;
             peer.owed = false;
-            let now = self.clock.tick(self.now);
+            let now = self.clock.tick(self.wall);
             self.send(
                 to,
                 Msg::Append {

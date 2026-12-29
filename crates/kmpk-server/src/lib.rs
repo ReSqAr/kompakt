@@ -26,7 +26,7 @@ use bytes::Bytes;
 use bytesize::ByteSize;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use kmpk_net::{Net, Outbox};
-use kmpk_node::{Config, Effect, Input, Node};
+use kmpk_node::{Config, Effect, Input, Node, Now};
 use kmpk_store::{StableRecord, Store};
 use kmpk_types::{Hlc, Msg, NodeId, Position, StreamId, View};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -34,7 +34,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::error;
 
 #[derive(Debug, thiserror::Error)]
@@ -99,7 +99,13 @@ pub struct Options {
     /// Extra time every sync takes. For experiments on a machine whose disk
     /// is faster than the one the system is meant for.
     pub sync_delay: Duration,
+    /// The time of day, in ms, that stamps follow; [`time_of_day`] outside
+    /// of experiments. It may be off, drift and jump: stamps never go back,
+    /// and no timeout runs on it.
+    pub wall_clock: WallClock,
 }
+
+pub type WallClock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 enum Cmd {
     Msg(NodeId, Msg),
@@ -125,11 +131,28 @@ pub struct Server {
     net: Net,
 }
 
-fn wall_ms() -> u64 {
+/// The system's time of day, in ms.
+#[must_use]
+pub fn time_of_day() -> u64 {
     let since = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The two clocks a node runs on.
+struct Clocks {
+    since: Instant,
+    wall: WallClock,
+}
+
+impl Clocks {
+    fn now(&self) -> Now {
+        Now {
+            mono: u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX),
+            wall: (self.wall)(),
+        }
+    }
 }
 
 impl Server {
@@ -143,6 +166,7 @@ impl Server {
             memory,
             tune,
             sync_delay,
+            wall_clock,
         } = options;
         let store = Store::open(&dir, memory)?;
         let (inbox, commands) = unbounded();
@@ -156,12 +180,16 @@ impl Server {
         let mut cfg = Config::new(id, peers.keys().copied().collect());
         tune(&mut cfg);
         let mut effects = Vec::new();
+        let clocks = Clocks {
+            since: Instant::now(),
+            wall: wall_clock,
+        };
         let node = Node::start(
             cfg,
             store.persisted()?,
             genesis.map(View::genesis),
             store.cursor()?,
-            wall_ms(),
+            clocks.now(),
             &store,
             &mut effects,
         );
@@ -181,6 +209,7 @@ impl Server {
             .spawn(move || sync_loop(&sync_store, &sync_requests, &sync_inbox, sync_delay))?;
 
         let mut driver = Driver {
+            clocks,
             node,
             store: store.clone(),
             outbox,
@@ -315,6 +344,7 @@ fn sync_loop(store: &Store, requests: &Receiver<u64>, inbox: &Sender<Cmd>, delay
 }
 
 struct Driver<O> {
+    clocks: Clocks,
     node: Node,
     store: Store,
     outbox: Outbox,
@@ -340,7 +370,7 @@ impl<O: Observer> Driver<O> {
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             };
-            let now = wall_ms();
+            let now = self.clocks.now();
             let mut next = first;
             let mut taken = 0usize;
             while let Some(cmd) = next {

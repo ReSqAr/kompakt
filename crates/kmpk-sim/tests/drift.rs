@@ -203,3 +203,56 @@ fn clocks_that_jump_both_ways() {
         chaos(seed, true);
     }
 }
+
+/// How long the slowest write took to be stable on every node, and the view
+/// the cluster ended in, when the wall clocks of `who` are set back.
+fn set_back(who: &[u32], back: i64) -> (u64, u64) {
+    let mut world = World::new(3, &NODES, tune);
+    for n in NODES {
+        world.set_clock(NodeId(n), 100_000, 1000);
+    }
+    let mut prefix = Prefix(Vec::new());
+    run(&mut world, &mut prefix, 300, &NODES);
+    for &n in who {
+        world.set_clock(NodeId(n), 100_000 - back, 1000);
+    }
+    let from = u64::try_from(world.timings().len()).unwrap();
+    run(&mut world, &mut prefix, 1_500, &NODES);
+    world.run_until(world.now + 3_000);
+    prefix.check(&world, "after");
+    let slowest = world
+        .timings()
+        .range(from..)
+        .map(|(req, t)| {
+            assert_eq!(t.stable.len(), 3, "write {req} is not stable everywhere");
+            t.stable.values().max().unwrap() - t.submitted
+        })
+        .max()
+        .unwrap();
+    (slowest, world.view_of(NodeId(2)).unwrap().no.0)
+}
+
+/// A wall clock that is set back, on one node or on all, must not stop
+/// anything: only stamps follow it, and they never go back. Timeouts that
+/// ran on it would stand still until it had caught up.
+#[test]
+fn a_clock_set_back_stops_nothing() {
+    let (untouched, _) = set_back(&[], 0);
+    println!("no clock touched: slowest write stable after {untouched} ms");
+    for (who, back) in [
+        (&NODES[..1], 1_000),
+        (&NODES[..1], 60_000),
+        (&NODES[..], 60_000),
+    ] {
+        let (slowest, view) = set_back(who, back);
+        println!(
+            "{} clocks set back {back} ms: slowest write stable after {slowest} ms, view {view}",
+            who.len()
+        );
+        assert!(
+            slowest <= untouched + 10,
+            "{slowest} ms, and {untouched} ms with no clock touched"
+        );
+        assert_eq!(view, 1, "nobody had to be voted out");
+    }
+}

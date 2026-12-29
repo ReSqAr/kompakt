@@ -205,9 +205,21 @@ enum Deferred {
     },
 }
 
+/// What time it is, by the two clocks a node needs, in ms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Now {
+    /// Time since any fixed point, on a clock nobody can set. Every timeout
+    /// runs on it: when to resend, to announce, to suspect a peer.
+    pub mono: u64,
+    /// Time of day. Only stamps follow it, and they never go back with it.
+    pub wall: u64,
+}
+
 pub struct Node {
     cfg: Config,
+    /// [`Now::mono`] and [`Now::wall`] of the input being handled.
     now: u64,
+    wall: u64,
     clock: Clock,
     /// Decided views by number. Never empty once the node is in a view.
     views: BTreeMap<ViewNo, View>,
@@ -245,13 +257,14 @@ impl Node {
         persisted: Persisted,
         genesis: Option<View>,
         cursor: Cursor,
-        now: u64,
+        now: Now,
         log: &dyn LogRead,
         out: &mut Vec<Effect>,
     ) -> Self {
         let mut node = Self {
             cfg,
-            now,
+            now: now.mono,
+            wall: now.wall,
             clock: Clock::new(),
             views: BTreeMap::new(),
             cur: ViewNo(0),
@@ -278,7 +291,7 @@ impl Node {
         }
         node.boot_view = node.cur;
         node.voting
-            .restore(persisted.promised, persisted.accepted, now);
+            .restore(persisted.promised, persisted.accepted, now.mono);
         for (id, len) in persisted.lens {
             if len == 0 {
                 continue;
@@ -314,8 +327,9 @@ impl Node {
 
     /// Feed one input; the effects are appended to `out` in the order they
     /// must take place.
-    pub fn step(&mut self, now: u64, input: Input, log: &dyn LogRead, out: &mut Vec<Effect>) {
-        self.now = self.now.max(now);
+    pub fn step(&mut self, now: Now, input: Input, log: &dyn LogRead, out: &mut Vec<Effect>) {
+        self.now = self.now.max(now.mono);
+        self.wall = now.wall;
         match input {
             Input::Tick => {}
             Input::Msg { from, msg } => self.on_msg(from, msg, log, out),

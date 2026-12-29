@@ -234,6 +234,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             memory: ByteSize::from_mib(args.memory_mib),
             tune: |cfg| cfg.announce_ms = ANNOUNCE_MS.load(Ordering::Relaxed),
             sync_delay: Duration::from_millis(args.sync_delay_ms),
+            wall_clock: std::sync::Arc::new(kmpk_server::time_of_day),
         };
         let server = Server::start(options, StableLag { epoch, samples })?;
         servers.insert(id, Arc::new(server));

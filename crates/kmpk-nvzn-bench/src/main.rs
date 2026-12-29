@@ -244,6 +244,7 @@ async fn start_kmpk(args: &Args, root: &Path, rig: &mut Rig) -> Vec<Node> {
             memory: ByteSize::from_mib(args.log_memory_mib),
             tune: |_| {},
             sync_delay: Duration::from_millis(args.sync_delay_ms),
+            wall_clock: std::sync::Arc::new(kmpk_server::time_of_day),
         };
         let server = Arc::new(Server::start(options, tap).expect("node"));
         log.attach(Arc::clone(&server));

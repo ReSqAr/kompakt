@@ -21,8 +21,8 @@ pub use rng::Rng;
 
 use bytes::Bytes;
 use disk::Disk;
-use kmpk_node::{Config, Effect, Input, Node};
-use kmpk_types::{Cursor, Msg, NodeId, Position, StreamId, View};
+use kmpk_node::{Config, Effect, Input, Node, Now};
+use kmpk_types::{Announce, Ballot, Cursor, Hlc, Msg, NodeId, Position, StreamId, View, ViewNo};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
@@ -108,6 +108,95 @@ struct Host {
     clock_offset: i64,
 }
 
+/// What nodes have told each other, kept across crashes. The stable order
+/// rests on nobody ever going back on any of it, so it is checked the moment
+/// it happens: a broken word is a bug even in a run where no node acted on it.
+#[derive(Default)]
+struct Word {
+    /// For each stream, what its origin announced: above entry `commit`, the
+    /// key, every stamp is above `closed`, the value. Only what says more
+    /// than everything at a lower commit is kept, so the values increase.
+    announced: BTreeMap<StreamId, BTreeMap<u64, Hlc>>,
+    /// Every entry that left its origin, by stream and sequence number.
+    entries: BTreeMap<(StreamId, u64), (Hlc, Bytes)>,
+    /// The view each ballot was used to propose.
+    proposed: BTreeMap<(ViewNo, Ballot), View>,
+    /// The view decided under each number.
+    decided: BTreeMap<ViewNo, View>,
+}
+
+impl Word {
+    fn announce(&mut self, stream: StreamId, said: Announce) {
+        let all = self.announced.entry(stream).or_default();
+        let known = all.range(..=said.commit).next_back().map(|(_, &c)| c);
+        if known < Some(said.closed) {
+            while let Some((&commit, _)) = all
+                .range(said.commit..)
+                .next()
+                .filter(|&(_, &closed)| closed <= said.closed)
+            {
+                all.remove(&commit);
+            }
+            all.insert(said.commit, said.closed);
+        }
+    }
+
+    fn entry(&mut self, stream: StreamId, seq: u64, hlc: Hlc, payload: &Bytes) {
+        if let Some(said) = self.announced.get(&stream) {
+            // The strongest thing said about this entry.
+            let closed = said.range(..seq).next_back().map(|(_, &c)| c);
+            assert!(
+                closed < Some(hlc),
+                "{stream:?} entry {seq} is stamped {hlc:?}, but its origin had closed {closed:?}"
+            );
+        }
+        let item = (hlc, payload.clone());
+        let known = self.entries.entry((stream, seq)).or_insert(item.clone());
+        assert_eq!(*known, item, "{stream:?} has two different entries {seq}");
+    }
+
+    fn sent(&mut self, from: NodeId, msg: &Msg) {
+        match msg {
+            Msg::Append {
+                stream,
+                first_seq,
+                entries,
+                announce,
+                ..
+            } => {
+                for (seq, entry) in (*first_seq..).zip(entries) {
+                    self.entry(*stream, seq, entry.hlc, &entry.payload);
+                }
+                self.announce(*stream, *announce);
+            }
+            Msg::AppendAck {
+                stream,
+                mine: Some(mine),
+                ..
+            } => {
+                let theirs = StreamId {
+                    view: stream.view,
+                    origin: from,
+                };
+                self.announce(theirs, *mine);
+            }
+            Msg::Accept { ballot, view } => {
+                let known = self
+                    .proposed
+                    .entry((view.no, *ballot))
+                    .or_insert_with(|| view.clone());
+                assert_eq!(known, view, "ballot {ballot:?} proposed two views");
+            }
+            _ => {}
+        }
+    }
+
+    fn decided(&mut self, view: &View) {
+        let known = self.decided.entry(view.no).or_insert_with(|| view.clone());
+        assert_eq!(known, view, "two views were decided as {:?}", view.no);
+    }
+}
+
 /// When a write was submitted, acknowledged and stable, in virtual ms.
 #[derive(Debug, Clone, Default)]
 pub struct Timing {
@@ -143,7 +232,11 @@ pub struct World {
     /// Per write: when it was submitted, acknowledged, and stable on each node.
     timings: BTreeMap<u64, Timing>,
     next_req: u64,
+    word: Word,
     pub tick_ms: u64,
+    /// Fail as soon as a node goes back on something it told a peer. Off, a
+    /// run fails only if that reaches the stable order.
+    pub hold_to_word: bool,
     /// Print every input and its effects: for reading a failing seed.
     pub trace: bool,
 }
@@ -169,7 +262,9 @@ impl World {
             writes: BTreeMap::new(),
             timings: BTreeMap::new(),
             next_req: 0,
+            word: Word::default(),
             tick_ms: 1,
+            hold_to_word: true,
             trace: false,
         };
         for id in ids {
@@ -209,7 +304,7 @@ impl World {
     fn boot(&mut self, id: NodeId, founding: bool) {
         let cfg = self.config(id);
         let genesis = founding.then(|| self.genesis.clone());
-        let now = self.wall(id);
+        let now = self.clocks(id);
         let Some(host) = self.hosts.get_mut(&id) else {
             return;
         };
@@ -265,8 +360,8 @@ impl World {
         self.cut.clear();
     }
 
-    /// Give `id` a wall clock of its own: it runs at `rate` per mille of
-    /// real time and is `offset` ms off. Calling it again makes the clock
+    /// Give `id` clocks of its own: they run at `rate` per mille of real
+    /// time, and its wall clock is `offset` ms off. Calling it again makes the clock
     /// jump, forwards or backwards.
     pub fn set_clock(&mut self, id: NodeId, offset: i64, rate: u64) {
         if let Some(host) = self.hosts.get_mut(&id) {
@@ -283,6 +378,16 @@ impl World {
         };
         let scaled = self.now.saturating_mul(host.clock_rate) / 1000;
         scaled.saturating_add_signed(host.clock_offset)
+    }
+
+    /// Both clocks of `id`. They run at the same rate; only the wall clock
+    /// is off and jumps.
+    fn clocks(&self, id: NodeId) -> Now {
+        let rate = self.hosts.get(&id).map_or(1000, |h| h.clock_rate);
+        Now {
+            mono: self.now.saturating_mul(rate) / 1000,
+            wall: self.wall(id),
+        }
     }
 
     /// A latency spike: for the next `for_ms`, what `from` sends to `to`
@@ -355,7 +460,7 @@ impl World {
     }
 
     fn input(&mut self, id: NodeId, input: Input) {
-        let now = self.wall(id);
+        let now = self.clocks(id);
         let Some(host) = self.hosts.get_mut(&id) else {
             return;
         };
@@ -366,7 +471,7 @@ impl World {
         let trace = self.trace.then(|| format!("{input:?}"));
         node.step(now, input, &host.disk, &mut out);
         if let Some(input) = trace {
-            eprintln!("{now} n{} <- {input}", id.0);
+            eprintln!("{now:?} n{} <- {input}", id.0);
             for effect in &out {
                 eprintln!("      -> {effect:?}");
             }
@@ -378,6 +483,9 @@ impl World {
         for effect in effects {
             match effect {
                 Effect::Send { to, msg } => {
+                    if self.hold_to_word {
+                        self.word.sent(id, &msg);
+                    }
                     let lost = self.cut.contains(&(id, to))
                         || (self.faults.drop_one_in > 0
                             && self.rng.below(self.faults.drop_one_in) == 0);
@@ -405,6 +513,11 @@ impl World {
                     }
                 }
                 Effect::Store { r#gen, op } => {
+                    if self.hold_to_word
+                        && let kmpk_node::StoreOp::View(view) = &op
+                    {
+                        self.word.decided(view);
+                    }
                     let sync = self.rng.between(self.faults.sync.0, self.faults.sync.1);
                     let Some(host) = self.hosts.get_mut(&id) else {
                         continue;

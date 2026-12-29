@@ -185,9 +185,16 @@ impl Node {
             deadline,
             accepting: None,
         });
+        // The ballot leaves only once it is on disk as promised. A node that
+        // crashed having used a ballot it does not remember would use it
+        // again for another view, and two quorums could accept different
+        // views under one ballot.
+        self.promise(ballot);
+        self.store_voting(out);
         let view = self.cur.next();
         for to in members {
-            self.send(to, Msg::Prepare { view, ballot }, out);
+            let msg = Msg::Prepare { view, ballot };
+            self.defer(Deferred::Send { to, msg }, out);
         }
     }
 
