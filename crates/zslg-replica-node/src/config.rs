@@ -32,6 +32,15 @@ pub struct ReplicaNodeConfig {
     pub raft_client_write_timeout: Duration,
     pub raft_snapshot_logs_since_last: u64,
     pub raft_max_in_snapshot_log_to_keep: u64,
+    /// How often the leader closes a window of the log and snapshots it to the
+    /// object store. An entry is stable, and folded, within about this long
+    /// plus `snapshot_cutoff_timeout` of being written.
+    ///
+    /// Every window that holds an entry is one upload, and one manifest entry
+    /// until the first compaction tier merges it: at 250 ms, under constant
+    /// writes, some ten million uploads a month and up to 480 entries. A log
+    /// nobody writes to uploads nothing, but every window, empty or not, is two
+    /// commits to the Raft log.
     pub snapshot_interval: Duration,
     pub snapshot_cutoff_timeout: Duration,
     pub snapshot_compaction_tiers: Vec<CompactionTier>,
@@ -171,7 +180,7 @@ impl ReplicaNodeConfig {
             raft_client_write_timeout: Duration::from_secs(30),
             raft_snapshot_logs_since_last: 100,
             raft_max_in_snapshot_log_to_keep: 10,
-            snapshot_interval: Duration::from_secs(5),
+            snapshot_interval: Duration::from_millis(250),
             snapshot_cutoff_timeout: Duration::from_millis(200),
             snapshot_compaction_tiers: vec![
                 Duration::from_secs(60).into(),
