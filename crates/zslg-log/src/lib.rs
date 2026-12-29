@@ -21,7 +21,9 @@ mod writer;
 pub use local_store_mut::LocalStoreMut;
 pub use local_store_view::{LocalStoreStream, LocalStoreView};
 pub use reader::{Reader, StableStream};
-pub use replica::{Replica, ReplicaStream, StampedWrite, WriteOutcome};
+pub use replica::{
+    Commit, DirectWrite, OutcomeSink, Replica, ReplicaStream, StampedWrite, WriteOutcome,
+};
 pub use replica_log::{Completion, ReplicaLog};
 pub use stable_archive::{ArchiveBounds, ArchiveStream, ArchiveUpperBound, StableArchiveReader};
 pub use stable_log::StableLogSnapshot;

@@ -30,6 +30,25 @@ use zslg_consensus_types::{RaftState, ReplicaStatus};
 use zslg_log_types::Data;
 use zslg_log_types::{DataId, LogIndex};
 
+/// Called with each outcome of a write connection, on the thread that decoded
+/// it. Returning `false` ends the connection.
+pub type OutcomeSink = Box<dyn FnMut(WriteOutcome) -> bool + Send>;
+
+/// A queued write's answer from the flush loop.
+pub type Commit = (DataId, Result<LogIndex, Error>);
+
+/// One write connection to a local replica, without a thread of its own.
+pub struct DirectWrite {
+    /// Hand a write over. `Some` is its answer, there and then (refused);
+    /// `None`: it was queued, and its commit arrives on `commits`.
+    pub submit: Box<dyn FnMut(StampedWrite) -> Option<WriteOutcome> + Send>,
+    /// Commits of what `submit` queued. Disconnects once `submit` is dropped
+    /// and everything it queued has been answered.
+    pub commits: crossbeam_channel::Receiver<Commit>,
+    /// Turn a commit into the outcome to report.
+    pub finish: Box<dyn FnMut(Commit) -> WriteOutcome + Send>,
+}
+
 /// The replica append stream: strictly increasing indices, forward purge gaps
 /// allowed.
 pub type ReplicaStream =
@@ -116,6 +135,32 @@ pub trait Replica: Send + Sync + 'static {
         &self,
         input: Channel<StampedWrite, crossbeam_combinators::Finite>,
     ) -> Channel<Result<WriteOutcome, Error>, crossbeam_combinators::Infinite>;
+
+    /// [`write`](Self::write), with each outcome handed to `sink` on the
+    /// thread that produced it instead of queued on the returned channel,
+    /// which then carries only the connection's terminal error and its end.
+    /// `Err` hands both back: this replica has no such path, use `write`.
+    #[allow(clippy::type_complexity, reason = "the fallback returns its inputs")]
+    fn write_into(
+        &self,
+        input: Channel<StampedWrite, crossbeam_combinators::Finite>,
+        sink: OutcomeSink,
+    ) -> Result<
+        Channel<Result<WriteOutcome, Error>, crossbeam_combinators::Infinite>,
+        (
+            Channel<StampedWrite, crossbeam_combinators::Finite>,
+            OutcomeSink,
+        ),
+    > {
+        Err((input, sink))
+    }
+
+    /// A write connection whose submitting side is a plain call, for a caller
+    /// that already has a thread reading writes: see [`DirectWrite`]. `None`:
+    /// this replica has no such path, use [`write`](Self::write).
+    fn direct_write(&self) -> Option<DirectWrite> {
+        None
+    }
 
     /// Resumable subscription to the replica's append stream.
     fn subscribe_from(&self, from: Option<LogIndex>) -> crate::ReplicaStream;

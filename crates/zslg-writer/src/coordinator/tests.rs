@@ -49,6 +49,9 @@ enum Resp {
 
 struct FakeReplica {
     resp: Resp,
+    /// Whether it hands its outcomes to the coordinator's sink, as a peer's
+    /// connection does, or streams them, as the writer's own node does.
+    to_sink: bool,
 }
 
 #[async_trait]
@@ -106,6 +109,30 @@ impl Replica for FakeReplica {
         run().err_into()
     }
 
+    fn write_into(
+        &self,
+        input: Channel<StampedWrite, Finite>,
+        mut sink: zslg_log::OutcomeSink,
+    ) -> Result<
+        Channel<Result<WriteOutcome, zslg_log::Error>, Infinite>,
+        (Channel<StampedWrite, Finite>, zslg_log::OutcomeSink),
+    > {
+        if !self.to_sink {
+            return Err((input, sink));
+        }
+        let mut outcomes = self.write(input);
+        let (alive, ended) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _alive = alive;
+            while let Ok(Ok(outcome)) = outcomes.recv() {
+                if !sink(outcome) {
+                    return;
+                }
+            }
+        });
+        Ok(Channel::from_infinite(ended, "test replica"))
+    }
+
     async fn fetch_status(&self) -> Result<ReplicaStatus, zslg_log::Error> {
         unimplemented!()
     }
@@ -127,7 +154,10 @@ impl Router for ScriptRouter {
     fn register_peer(&self, _: NodeId, _: zslg_net::PeerAddr) {}
     fn remote(&self, node_id: NodeId) -> Arc<dyn ReplicaClient> {
         let resp = self.script.get(&node_id).cloned().unwrap_or(Resp::Down);
-        replica_only(Arc::new(FakeReplica { resp }))
+        replica_only(Arc::new(FakeReplica {
+            resp,
+            to_sink: node_id != nid(1),
+        }))
     }
     fn remote_direct(&self, _: zslg_net::PeerAddr) -> Arc<dyn ReplicaClient> {
         unimplemented!("ScriptRouter: direct dial not used")
@@ -193,7 +223,9 @@ async fn write_succeeds_when_quorum_acks() {
 /// stream talking to the dropped service instance, which answers every write
 /// `Failed(Shutdown)` and never ends the stream. The coordinator must drop
 /// that stream and reopen one, or the node is refused for good — and with two
-/// such nodes the writer never reaches a quorum again.
+/// such nodes the writer never reaches a quorum again. Whichever way the
+/// outcomes come: `n1` streams them, `n2` hands them to the sink, and a quorum
+/// needs both.
 #[tokio::test]
 async fn a_stream_to_a_dropped_instance_is_reopened() {
     let (n1, n2, n3) = (nid(1), nid(2), nid(3));
@@ -204,7 +236,7 @@ async fn a_stream_to_a_dropped_instance_is_reopened() {
         BTreeMap::from([
             (n1, Resp::DroppedInstanceThenAck(flag(), s.clone())),
             (n2, Resp::DroppedInstanceThenAck(flag(), s.clone())),
-            (n3, Resp::Ack(s.clone())),
+            (n3, Resp::Silent),
         ]),
     );
 

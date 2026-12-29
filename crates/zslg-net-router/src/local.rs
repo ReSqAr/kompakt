@@ -68,6 +68,10 @@ impl Replica for LocalReplicaClient {
         self.replica.write(input)
     }
 
+    fn direct_write(&self) -> Option<zslg_log::DirectWrite> {
+        self.replica.direct_write()
+    }
+
     fn subscribe_from(&self, from: Option<LogIndex>) -> zslg_log::ReplicaStream {
         self.replica.subscribe_from(from)
     }

@@ -12,6 +12,7 @@ mod tests {
 
     use crossbeam_combinators::Channel;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Duration;
     use tokio::sync::watch;
     use zslg_consensus::RaftStateHandle;
@@ -24,6 +25,7 @@ mod tests {
     use zslg_log::{LogIndex, StampedWrite, WriteOutcome};
     use zslg_log::{Replica, ReplicaLog as _};
     use zslg_log_fake::make_data;
+    use zslg_net::Router as _;
     use zslg_replica_log::{ReplicaLogConfig, ReplicaLogStore};
     use zslg_replica_service::ReplicaService;
     use zslg_time::{ClockError, Hlc};
@@ -165,6 +167,150 @@ mod tests {
                 .all(|o| matches!(o, Ok(WriteOutcome::Accepted { .. }))),
             "all writes accepted: {collected:?}"
         );
+    }
+
+    /// [`Replica::direct_write`] keeps the contract of `write`: a refusal is
+    /// the call's own answer, everything queued is answered on `commits`, and
+    /// `commits` ends once `submit` is gone and nothing is left to answer.
+    #[tokio::test]
+    async fn invariant_direct_write_drains_before_ending() {
+        let me = nid(1);
+        let rig = rig(me, &[me], 1_000, Duration::from_secs(10)).await;
+        assert!(rig.gate.set_cutoff(Hlc(1_000)).await);
+        let zslg_log::DirectWrite {
+            mut submit,
+            commits,
+            mut finish,
+        } = rig.node.direct_write().expect("a direct path");
+
+        let refused = submit(StampedWrite::now(make_data(0, 1_000, b"payload")));
+        assert!(matches!(
+            refused,
+            Some(WriteOutcome::Rejected {
+                error: Error::Clock(ClockError::HlcCutoff(_)),
+                ..
+            })
+        ));
+        for i in 1..=8u8 {
+            let answer = submit(StampedWrite::now(make_data(i, 1_001, b"payload")));
+            assert!(answer.is_none(), "queued, answered later: {answer:?}");
+        }
+        drop(submit);
+
+        let outcomes = tokio::task::spawn_blocking(move || {
+            commits.iter().map(&mut finish).collect::<Vec<_>>()
+        });
+        let outcomes = tokio::time::timeout(Duration::from_secs(10), outcomes)
+            .await
+            .expect("the commits must end")
+            .expect("join");
+        assert_eq!(outcomes.len(), 8, "every queued write is answered");
+        assert!(
+            outcomes
+                .iter()
+                .all(|o| matches!(o, WriteOutcome::Accepted { .. })),
+            "{outcomes:?}"
+        );
+    }
+
+    /// A write connection to a peer, client and server: the sink is given the
+    /// outcome of every write, whether the log, the gate or the frame's own
+    /// clock decided it, and ends the connection by answering `false`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peers_outcomes_reach_the_sink() {
+        const SKEW: Duration = Duration::from_secs(10);
+        const WAIT: Duration = Duration::from_secs(10);
+        let me = nid(1);
+        let rig = rig(me, &[me], 1_000, SKEW).await;
+        assert!(rig.gate.set_cutoff(Hlc(1_000)).await);
+        let mut shutdown = shutdown::Shutdown::<zslg_error::Error>::new();
+        let addr = zslg_net_setup::bind_server(
+            zslg_net_fake::replica_only(rig.node.clone()),
+            Arc::new(HlcClock::with_time_source(SKEW, Box::new(|| 1_000))),
+            zslg_net_setup::RpcServerConfig {
+                listen_addr: "127.0.0.1:0".parse().expect("addr"),
+                socket_opts: zslg_net_setup::SocketOpts::for_test(),
+                node_id: me,
+            },
+            &mut shutdown,
+        )
+        .expect("bind");
+        let now = Arc::new(AtomicU64::new(1_000));
+        let time = now.clone();
+        let clock = HlcClock::with_time_source(
+            Duration::from_secs(3600),
+            Box::new(move || time.load(Ordering::SeqCst)),
+        );
+        let router = zslg_net_client::RemoteRouter::for_test(Arc::new(clock), WAIT);
+        router.register_peer(
+            me,
+            zslg_net::PeerAddr {
+                addr: addr.into(),
+                server_name: "localhost".into(),
+            },
+        );
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (seen_tx, seen) = crossbeam_channel::unbounded();
+        let enough = Arc::new(AtomicBool::new(false));
+        let stop = enough.clone();
+        let Ok(ended) = router.remote(me).write_into(
+            Channel::closed(rx),
+            Box::new(move |outcome| {
+                let last = stop.load(Ordering::SeqCst);
+                let _ = seen_tx.send(outcome);
+                !last
+            }),
+        ) else {
+            panic!("a peer takes a sink");
+        };
+        tokio::task::spawn_blocking(move || {
+            let write = |seed: u8, hlc: u64| {
+                let write = make_data(seed, hlc, b"payload");
+                let data_id = write.data_id;
+                tx.send(StampedWrite::now(write)).expect("send");
+                data_id
+            };
+            let mut sent: Vec<_> = (0..100).map(|i| write(i, 1_001)).collect();
+            sent.push(write(100, 1_000));
+            let outcomes: Vec<_> = sent
+                .iter()
+                .map(|_| seen.recv_timeout(WAIT).expect("an outcome for each write"))
+                .collect();
+            let mut answered: Vec<_> = outcomes.iter().map(WriteOutcome::data_id).collect();
+            answered.sort();
+            sent.sort();
+            assert_eq!(answered, sent);
+            for outcome in &outcomes {
+                match outcome {
+                    WriteOutcome::Accepted { data_id, .. } => assert!(data_id.hlc() > Hlc(1_000)),
+                    WriteOutcome::Rejected { data_id, .. } => assert_eq!(data_id.hlc(), Hlc(1_000)),
+                    failed => panic!("{failed:?}"),
+                }
+            }
+
+            // The sender's clock jumps: its frames fail, the connection stays.
+            now.store(1_000_000, Ordering::SeqCst);
+            write(101, 1_002);
+            assert!(matches!(
+                seen.recv_timeout(WAIT).expect("an outcome"),
+                WriteOutcome::Failed {
+                    error: Error::Clock(ClockError::HlcDriftTooLarge { .. }),
+                    ..
+                }
+            ));
+
+            enough.store(true, Ordering::SeqCst);
+            write(102, 1_002);
+            seen.recv_timeout(WAIT).expect("the last outcome");
+            // `tx` is still open: it is the sink's answer that ends this.
+            assert_eq!(ended.items().count(), 0, "only the end comes this way");
+            drop(tx);
+        })
+        .await
+        .expect("join");
+        shutdown.token().cancel();
+        let _ = shutdown.run(Duration::from_secs(1)).await;
     }
 
     /// Dropping the output tears the pipeline down: the producer's sends fail

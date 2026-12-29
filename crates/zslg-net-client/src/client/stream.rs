@@ -71,12 +71,14 @@ impl StreamOpener {
         &self,
         node_id: NodeId,
         input: Channel<StampedWrite, crossbeam_combinators::Finite>,
+        sink: Option<zslg_log::OutcomeSink>,
     ) -> Channel<Result<WriteOutcome, Error>, crossbeam_combinators::Infinite> {
         open_write(
             self.rpc_weak.clone(),
             Target::Registered(node_id),
             input,
             self.pool_channel_cap,
+            sink,
         )
     }
 
