@@ -47,7 +47,7 @@ use tracing::info;
 use crate::Error;
 use crate::metrics;
 use crossbeam_combinators::{
-    Channel, Fanout, FanoutConfig, OverflowPolicy, Registry, Segment, broadcast,
+    Channel, Fanout, FanoutConfig, Linger, OverflowPolicy, Registry, Segment, broadcast,
 };
 use rocksdb_kit::Storage;
 use zslg_log::Data;
@@ -129,6 +129,30 @@ pub struct ReplicaLogStore {
     max_flush_batch: usize,
 }
 
+/// Entries the live tail gathers at most while it lingers.
+const LINGER_ENTRIES: usize = 256;
+
+/// An idle subscriber must take a whole flush batch without being shed (see
+/// `ReplicaLogConfig::validate`). What was gathered before that batch came goes
+/// out with it, so a lingering tail gives every subscriber that much more room.
+fn live_tail_config(
+    subscribe_channel_capacity: usize,
+    linger: std::time::Duration,
+) -> FanoutConfig {
+    if linger.is_zero() {
+        return FanoutConfig::with_sub_cap(bytesize::nonzero(subscribe_channel_capacity));
+    }
+    FanoutConfig {
+        linger: Some(Linger {
+            time: linger,
+            elements: bytesize::nonzero(LINGER_ENTRIES),
+        }),
+        ..FanoutConfig::with_sub_cap(bytesize::nonzero(
+            subscribe_channel_capacity.saturating_add(LINGER_ENTRIES),
+        ))
+    }
+}
+
 impl ReplicaLogStore {
     pub async fn open(
         storage: Arc<Storage>,
@@ -140,18 +164,20 @@ impl ReplicaLogStore {
             write_tx,
             config.subscribe_channel_capacity.get(),
             config.max_flush_batch.get(),
+            config.live_tail_linger,
         )
         .await
     }
 
-    /// As [`Self::open`], with the two queue sizes supplied rather than taken
-    /// from a config — the entry point the test constructors use. Production
-    /// reaches it through [`Self::open`], carrying the operator's config.
+    /// As [`Self::open`], with what that takes from its config supplied — the
+    /// entry point the test constructors use. Production reaches it through
+    /// [`Self::open`], carrying the operator's config.
     async fn open_sized(
         storage: Arc<Storage>,
         write_tx: crossbeam_channel::Sender<PendingWrite>,
         subscribe_channel_capacity: usize,
         max_flush_batch: usize,
+        live_tail_linger: std::time::Duration,
     ) -> Result<Self, Error> {
         // The replica log is a durability source of truth — genuine corruption
         // refuses to open (CLAUDE.md §8: wipe + new NodeId).
@@ -180,7 +206,7 @@ impl ReplicaLogStore {
 
         let (live, live_registry) = broadcast(
             "replica live tail",
-            FanoutConfig::with_sub_cap(bytesize::nonzero(subscribe_channel_capacity)),
+            live_tail_config(subscribe_channel_capacity, live_tail_linger),
             OverflowPolicy::Shed,
         );
         Ok(Self {
@@ -211,6 +237,7 @@ impl ReplicaLogStore {
                 write_tx,
                 sizing.subscribe_channel_capacity.get(),
                 sizing.max_flush_batch.get(),
+                sizing.live_tail_linger,
             )
             .await?,
         );

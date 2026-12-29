@@ -90,6 +90,8 @@ pub struct ReplicaNodeConfig {
     pub replica_log_write_out_capacity: NonZeroUsize,
     /// Max records drained into one replica-log append + fsync.
     pub replica_log_max_flush_batch: NonZeroUsize,
+    /// See [`zslg_replica_log::ReplicaLogConfig::live_tail_linger`].
+    pub replica_log_live_tail_linger: Duration,
     pub learner_fetch_sweep_interval: Duration,
     pub learner_purge_grace_period: Duration,
     pub learner_local_store_flush_interval: Duration,
@@ -200,6 +202,7 @@ impl ReplicaNodeConfig {
             replica_log_write_channel_capacity: bytesize::nonzero(4096),
             replica_log_write_out_capacity: bytesize::nonzero(2048),
             replica_log_max_flush_batch: bytesize::nonzero(1024),
+            replica_log_live_tail_linger: Duration::from_millis(5),
             learner_fetch_sweep_interval: Duration::from_secs(2),
             learner_purge_grace_period: Duration::from_secs(5 * 60),
             learner_local_store_flush_interval: Duration::from_secs(1),

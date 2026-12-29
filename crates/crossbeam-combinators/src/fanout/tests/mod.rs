@@ -13,6 +13,7 @@ pub(super) fn config(data: usize, register: usize, sub: usize) -> FanoutConfig {
         data_cap: cap(data),
         register_cap: cap(register),
         sub_cap: cap(sub),
+        linger: None,
     }
 }
 

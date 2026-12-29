@@ -31,12 +31,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use crossbeam_combinators::testing::ChannelTestExt as _;
-use futures::StreamExt as _;
 use object_store::ObjectStore;
 use tracing_subscriber::EnvFilter;
 
-use crate::{Cluster, ClusterConfig, assert_cluster_invariants};
+use crate::{Cluster, ClusterConfig, assert_cluster_invariants, write_until_in_unstable_tail};
 use zslg::ReplicaNodeConfig;
 use zslg_consensus::NodeId;
 
@@ -94,29 +92,6 @@ async fn write_batch(cluster: &Cluster, tag: u8, n: u8) {
             .await
             .expect("write must reach quorum");
     }
-}
-
-/// Wait until `node` sees an entry whose first byte is `tag` in its unstable tail.
-async fn assert_tail_sees(cluster: &Cluster, node: NodeId, tag: u8) {
-    let reader = cluster.node(node).reader();
-    let seen = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let mut stream = reader.unstable_tail().into_test_stream();
-            while let Some(item) = stream.next().await {
-                if let Ok(d) = item
-                    && d.blob.first() == Some(&tag)
-                {
-                    return;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await;
-    assert!(
-        seen.is_ok(),
-        "{node:?} never observed a write tagged {tag:#x}"
-    );
 }
 
 // ── test ──────────────────────────────────────────────────────────────
@@ -209,7 +184,13 @@ async fn rolling_replacement_survives_full_node_rotation() {
         // Sustained writes survive the replacement, and the replacement sees them.
         let tag = u8::try_from(i + 1).expect("few rotations");
         write_batch(&cluster, tag, 5).await;
-        assert_tail_sees(&cluster, _new_id, tag).await;
+        write_until_in_unstable_tail(
+            &cluster.node(leader_of(&cluster)).writer(),
+            &cluster.node(_new_id).reader(),
+            &Bytes::from(vec![tag, u8::MAX]),
+            Duration::from_secs(30),
+        )
+        .await;
         // See fragility notes at top of file.
         tokio::time::sleep(Duration::from_secs(2)).await;
     }

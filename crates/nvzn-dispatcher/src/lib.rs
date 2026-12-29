@@ -167,6 +167,7 @@ impl Dispatcher {
                     .unwrap_or(std::num::NonZeroUsize::MIN),
                 sub_cap: std::num::NonZeroUsize::new(SUBSCRIBER_CAPACITY)
                     .unwrap_or(std::num::NonZeroUsize::MIN),
+                linger: None,
             },
             crossbeam_combinators::OverflowPolicy::Block,
         );

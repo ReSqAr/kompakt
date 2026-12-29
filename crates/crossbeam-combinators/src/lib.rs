@@ -59,7 +59,7 @@ pub mod testing;
 
 pub use channel::{AbortReason, CancelHandle, Cancellation, Channel, Closer, End, ReadyBatch};
 pub use fanout::{
-    Fanout, FanoutConfig, KeyedRegistry, OverflowPolicy, Registry, RegistryError, Stopped,
+    Fanout, FanoutConfig, KeyedRegistry, Linger, OverflowPolicy, Registry, RegistryError, Stopped,
     TryPublishError, broadcast, keyed,
 };
 pub use feed::{Closed, Disconnected, Feed};

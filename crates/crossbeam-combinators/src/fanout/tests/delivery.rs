@@ -118,6 +118,7 @@ fn a_subscriber_never_sees_what_was_published_before_it_subscribed() {
             data_cap: NonZeroUsize::new(8).unwrap(),
             register_cap: NonZeroUsize::new(8).unwrap(),
             sub_cap: NonZeroUsize::new(1).unwrap(),
+            linger: None,
         };
         let (fanout, registry) = broadcast::<u32>("order", config, OverflowPolicy::Block);
         let mut slow = registry.subscribe().unwrap();
@@ -146,4 +147,94 @@ fn a_subscriber_never_sees_what_was_published_before_it_subscribed() {
             .is_ok(),
         "a subscriber was handed elements published before it subscribed"
     );
+}
+
+/// Give the thread time to take the registrations and go idle: only an element
+/// that ends an idle spell is held back.
+fn let_it_idle() {
+    std::thread::sleep(std::time::Duration::from_millis(100));
+}
+
+fn lingering(config: FanoutConfig, time: std::time::Duration, elements: usize) -> FanoutConfig {
+    let elements = NonZeroUsize::new(elements).unwrap();
+    FanoutConfig {
+        linger: Some(crate::Linger { time, elements }),
+        ..config
+    }
+}
+
+#[test]
+fn a_linger_holds_the_first_element_back_and_loses_none() {
+    let linger = std::time::Duration::from_millis(50);
+    let (fanout, registry) = broadcast(
+        "test",
+        lingering(config(128, 4, 64), linger, 64),
+        OverflowPolicy::Shed,
+    );
+    let mut sub = registry.subscribe().unwrap();
+    let_it_idle();
+
+    let t0 = std::time::Instant::now();
+    for n in 0..32u32 {
+        fanout.publish(n).unwrap();
+    }
+    assert_eq!(sub.recv().unwrap(), 0);
+    assert!(
+        t0.elapsed() >= linger,
+        "the first element after an idle spell waits out the linger"
+    );
+    // Everything published meanwhile follows in order, without another wait
+    // per element: 31 more lingers would take over a second and a half.
+    for n in 1..32u32 {
+        assert_eq!(sub.recv().unwrap(), n);
+    }
+    assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+    fanout.shutdown();
+}
+
+/// A producer must not find the queue full because the thread is waiting, and
+/// one that has nothing more to say need not wait for it either.
+#[test]
+fn a_linger_ends_with_enough_elements_or_with_the_producer() {
+    let (fanout, registry) = broadcast(
+        "test",
+        lingering(config(16, 4, 64), std::time::Duration::from_secs(60), 8),
+        OverflowPolicy::Shed,
+    );
+    let mut sub = registry.subscribe().unwrap();
+    let t0 = std::time::Instant::now();
+    // Twice, so that a signal left over from the first burst has its chance
+    // to end the second one early.
+    for burst in 0..2u32 {
+        let_it_idle();
+        for n in 0..12 {
+            fanout.publish(burst * 12 + n).unwrap();
+        }
+        for n in 0..12 {
+            assert_eq!(sub.recv().unwrap(), burst * 12 + n);
+        }
+    }
+    let_it_idle();
+    fanout.publish(24).unwrap();
+    let_it_idle();
+    assert!(sub.try_recv().is_none(), "one element alone waits");
+    fanout.drain(std::time::Duration::from_secs(30));
+    assert_eq!(sub.recv().unwrap(), 24);
+    assert!(t0.elapsed() < std::time::Duration::from_secs(20));
+}
+
+#[test]
+fn a_shutdown_does_not_wait_for_a_linger() {
+    let (fanout, registry) = broadcast(
+        "test",
+        lingering(config(16, 4, 64), std::time::Duration::from_secs(60), 8),
+        OverflowPolicy::Shed,
+    );
+    let _sub = registry.subscribe().unwrap();
+    let_it_idle();
+    fanout.publish(0u32).unwrap();
+    let_it_idle();
+    let t0 = std::time::Instant::now();
+    fanout.shutdown();
+    assert!(t0.elapsed() < std::time::Duration::from_secs(20));
 }

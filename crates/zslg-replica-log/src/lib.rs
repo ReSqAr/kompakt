@@ -54,6 +54,11 @@ pub struct ReplicaLogConfig {
     pub write_out_capacity: NonZeroUsize,
     /// Max records drained into one append + fsync.
     pub max_flush_batch: NonZeroUsize,
+    /// How long the live tail holds the first entry after an idle spell back,
+    /// so that subscribers, and all that runs behind them, are woken per burst
+    /// instead of per entry. What subscribers see is late by up to this much;
+    /// a write's acknowledgement is not. Zero passes entries on at once.
+    pub live_tail_linger: Duration,
     /// The owning node's durable identity — the one `replica_log_config()` was
     /// called with. Identity, not a tunable: filled by the producer.
     pub effective_node_id: NodeId,
@@ -74,6 +79,7 @@ impl ReplicaLogConfig {
             write_channel_capacity: bytesize::nonzero(4096),
             write_out_capacity: bytesize::nonzero(2048),
             max_flush_batch: bytesize::nonzero(1024),
+            live_tail_linger: Duration::from_millis(5),
             effective_node_id,
         }
     }
