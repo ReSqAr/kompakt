@@ -19,6 +19,7 @@ use nvzn::{
     Dispatcher, Projection, ProjectionId, ProjectionTypeId, Ref, StoreConfig, Tenant, View, Write,
 };
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -107,6 +108,9 @@ struct Args {
     /// Threads reading ahead of the fold.
     #[arg(long, default_value_t = 0)]
     fold_readers: usize,
+    /// Fold each burst without first fetching its rows in one batched read.
+    #[arg(long)]
+    no_fold_prefetch: bool,
     /// How many accounts take nine deposits in ten; all of them if unset.
     #[arg(long)]
     hot_accounts: Option<u64>,
@@ -220,6 +224,7 @@ async fn main() {
     config.max_open_files = args.open_files;
     config.row_cache = ByteSize::from_mib(args.row_cache_mib);
     config.fold_readers = args.fold_readers;
+    config.fold_prefetch = !args.no_fold_prefetch;
     config.target_file_size = args.file_mib.map(ByteSize::from_mib);
     let token = CancellationToken::new();
     let mut dispatcher = Dispatcher::new(&config, log.clone(), log.clone(), &token)
@@ -230,7 +235,19 @@ async fn main() {
     manager.register::<Account>().expect("register");
     let (writer, reader) = manager.finalise().expect("finalise");
 
-    let memo = "m".repeat(args.memo_bytes);
+    // Text that does not compress much, so that the rows fill files.
+    let memo = |i: u64| -> String {
+        let mut x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut text = String::with_capacity(args.memo_bytes);
+        while text.len() < args.memo_bytes {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let _ = write!(text, "{x:016x}");
+        }
+        text.truncate(args.memo_bytes);
+        text
+    };
     for n in 0..args.events {
         let draw = n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let among = match args.hot_accounts {
@@ -240,7 +257,7 @@ async fn main() {
         let deposit = DepositV1 {
             account: (draw >> 8) % among,
             amount: 1,
-            memo: memo.clone(),
+            memo: memo(n),
         };
         writer.write(&[deposit.into()]).await.expect("write");
     }
