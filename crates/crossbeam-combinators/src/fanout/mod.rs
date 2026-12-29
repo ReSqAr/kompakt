@@ -39,7 +39,7 @@ mod producer;
 mod registry;
 mod thread;
 
-pub use config::{FanoutConfig, OverflowPolicy};
+pub use config::{FanoutConfig, Linger, OverflowPolicy};
 pub use error::{RegistryError, Stopped, TryPublishError};
 pub use producer::Fanout;
 pub use registry::{KeyedRegistry, Registry};
@@ -109,6 +109,7 @@ where
         closed: Mutex::new(false),
         published: AtomicU64::new(0),
     });
+    let (enough_tx, enough_rx) = crossbeam_channel::bounded(1);
     let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(0);
     let join = spawn(
         data_rx,
@@ -116,11 +117,13 @@ where
         shutdown_rx,
         route,
         overflow,
+        config.linger.map(|linger| (linger, enough_rx)),
         Arc::clone(&state),
         done_tx,
     );
     let fanout = Fanout {
         tx: data_tx,
+        linger: config.linger.map(|linger| (linger, enough_tx)),
         shutdown: Shutdown {
             signal: Some(shutdown_tx),
             join: Some(join),

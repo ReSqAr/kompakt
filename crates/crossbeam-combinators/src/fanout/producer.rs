@@ -7,6 +7,7 @@ use std::thread::JoinHandle;
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use parking_lot::Mutex;
 
+use super::config::Linger;
 use super::error::{Stopped, TryPublishError};
 
 /// What the producer, the registries and the thread share: whether
@@ -31,6 +32,8 @@ pub(super) struct State {
 /// first.
 pub struct Fanout<T> {
     pub(super) tx: Sender<(u64, T)>,
+    /// The linger, and how the thread is told that it has held enough.
+    pub(super) linger: Option<(Linger, Sender<()>)>,
     pub(super) shutdown: Shutdown,
     pub(super) state: Arc<State>,
 }
@@ -45,7 +48,9 @@ impl<T> Fanout<T> {
         let seq = self.state.published.fetch_add(1, Ordering::SeqCst);
         self.tx
             .send((seq, item))
-            .map_err(|e| Stopped(e.into_inner().1))
+            .map_err(|e| Stopped(e.into_inner().1))?;
+        self.end_linger_if_enough();
+        Ok(())
     }
 
     /// Queue `item` without waiting.
@@ -58,7 +63,17 @@ impl<T> Fanout<T> {
         self.tx.try_send((seq, item)).map_err(|e| match e {
             TrySendError::Full((_, item)) => TryPublishError::Full(item),
             TrySendError::Disconnected((_, item)) => TryPublishError::Stopped(item),
-        })
+        })?;
+        self.end_linger_if_enough();
+        Ok(())
+    }
+
+    fn end_linger_if_enough(&self) {
+        if let Some((linger, enough)) = &self.linger
+            && linger.held(self.tx.len())
+        {
+            let _ = enough.try_send(());
+        }
     }
 
     /// Finish delivering what is queued, then stop. Blocking: from async code,
@@ -73,9 +88,12 @@ impl<T> Fanout<T> {
     /// it the thread is cancelled as `shutdown` would.
     pub fn drain(self, grace: std::time::Duration) {
         let Self {
-            tx, mut shutdown, ..
+            tx,
+            linger,
+            mut shutdown,
+            ..
         } = self;
-        drop(tx);
+        drop((tx, linger));
         if let Some(done) = shutdown.done.take() {
             // The thread drops its end when it exits, which wakes this at once.
             let _ = done.recv_timeout(grace);

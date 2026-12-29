@@ -654,6 +654,49 @@ async fn full_flush_batch_does_not_shed_a_draining_subscriber() {
     assert_eq!(seen, batch, "every record reached the subscriber");
 }
 
+/// The live tail gathers entries of many batches before it hands them out at
+/// once. That comes on top of the one batch a subscriber's configured depth is
+/// for, so it must have its own room: this subscriber reads nothing until the
+/// tail has gathered all it can, and is still there.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_linger_gathers_does_not_shed_a_subscriber() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = crate::testing::open_for_test(&dir.path().join("replica-log")).expect("storage");
+    let (tx, rx) = crossbeam_channel::bounded(16);
+    let linger = std::time::Duration::from_secs(60);
+    let store = Arc::new(
+        ReplicaLogStore::open_sized(storage, tx, 1, 1, linger)
+            .await
+            .expect("open"),
+    );
+    let _flush = tokio::spawn(flush_loop(
+        Arc::downgrade(&store),
+        rx,
+        CancellationToken::new(),
+    ));
+    let mut ch = Arc::clone(&store).subscribe_from(None);
+
+    let gathered = u64::try_from(LINGER_ENTRIES).expect("count");
+    for n in 0..gathered {
+        let hlc = 100u64.saturating_add(n);
+        let data = make_data(u8::try_from(n % 256).expect("seed"), hlc, b"x");
+        store
+            .append(data, test_guard(Hlc(hlc)))
+            .await
+            .expect("append");
+    }
+    let read = tokio::task::spawn_blocking(move || {
+        for n in 0..gathered {
+            let (index, _) = ch.recv().expect("still subscribed").expect("entry");
+            assert_eq!(index, LogIndex(n));
+        }
+    });
+    tokio::time::timeout(linger / 2, read)
+        .await
+        .expect("the wait ends once it has gathered enough")
+        .expect("join");
+}
+
 #[tokio::test]
 async fn subscribe_from_returns_in_index_order() {
     let (_dir, store) = fresh_store().await;
@@ -800,7 +843,7 @@ async fn max_hlc_folds_every_entry_of_one_batch() {
     let storage = crate::testing::open_for_test(&dir.path().join("replica-log")).expect("storage");
     let (tx, rx) = crossbeam_channel::bounded(4);
     let store = Arc::new(
-        ReplicaLogStore::open_sized(storage, tx.clone(), 16, 16)
+        ReplicaLogStore::open_sized(storage, tx.clone(), 16, 16, std::time::Duration::ZERO)
             .await
             .expect("open"),
     );

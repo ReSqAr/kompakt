@@ -3,9 +3,9 @@
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use crossbeam_channel::{Receiver, Select, Sender};
+use crossbeam_channel::{Receiver, Select, Sender, select};
 
-use super::config::OverflowPolicy;
+use super::config::{Linger, OverflowPolicy};
 use super::producer::State;
 
 pub(super) struct Subscriber<K, T> {
@@ -15,12 +15,24 @@ pub(super) struct Subscriber<K, T> {
     since: u64,
 }
 
+impl Linger {
+    /// Whether it holds enough with `queued` elements behind the one in hand.
+    pub(super) const fn held(&self, queued: usize) -> bool {
+        queued.saturating_add(1) >= self.elements.get()
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the thread's end of each channel, handed over once"
+)]
 pub(super) fn spawn<K, T, F>(
     data_rx: Receiver<(u64, T)>,
     register_rx: Receiver<(K, Sender<T>, u64)>,
     shutdown_rx: Receiver<()>,
     route: F,
     overflow: OverflowPolicy,
+    linger: Option<(Linger, Receiver<()>)>,
     state: Arc<State>,
     done: Sender<()>,
 ) -> JoinHandle<()>
@@ -32,7 +44,15 @@ where
     thread::Builder::new()
         .name("fanout".to_owned())
         .spawn(move || {
-            run(data_rx, register_rx, shutdown_rx, route, overflow, state);
+            run(
+                data_rx,
+                register_rx,
+                shutdown_rx,
+                route,
+                overflow,
+                linger,
+                state,
+            );
             drop(done);
         })
         .expect("spawn fan-out thread")
@@ -44,6 +64,7 @@ pub(super) fn run<K, T, F>(
     shutdown_rx: Receiver<()>,
     route: F,
     overflow: OverflowPolicy,
+    linger: Option<(Linger, Receiver<()>)>,
     state: Arc<State>,
 ) where
     K: Eq + Copy + Send + 'static,
@@ -55,6 +76,7 @@ pub(super) fn run<K, T, F>(
 
     'fanout: loop {
         // Phase 1: one element, a registration, or shutdown.
+        let was_idle = data_rx.is_empty();
         let mut sel = Select::new_biased();
         let shutdown_op = sel.recv(&shutdown_rx);
         let register_op = register_open.then(|| sel.recv(&register_rx));
@@ -77,6 +99,19 @@ pub(super) fn run<K, T, F>(
             Ok(numbered) => numbered,
             Err(_) => break 'fanout,
         };
+        if was_idle && let Some((linger, enough_rx)) = &linger {
+            // A signal from before this wait. If what it counted is still
+            // queued, the length says it too.
+            let _ = enough_rx.try_recv();
+            if !linger.held(data_rx.len()) {
+                select! {
+                    recv(shutdown_rx) -> _ => break 'fanout,
+                    // Enough, or the producer is gone.
+                    recv(enough_rx) -> _ => {}
+                    default(linger.time) => {}
+                }
+            }
+        }
 
         // Phase 2: the current element's recipient set is fixed.
         let key = route(&element);

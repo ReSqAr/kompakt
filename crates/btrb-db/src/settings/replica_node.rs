@@ -240,6 +240,11 @@ pub(super) fn replica_log(env: &mut Env, c: &mut ReplicaNodeConfig) -> Result<()
         "ZSLG_REPLICA_LOG_MAX_FLUSH_BATCH",
         parse::nonzero,
     )?;
+    env.set(
+        &mut c.replica_log_live_tail_linger,
+        "ZSLG_REPLICA_LOG_LIVE_TAIL_LINGER",
+        parse::duration,
+    )?;
     Ok(())
 }
 
