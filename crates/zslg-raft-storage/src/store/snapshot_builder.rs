@@ -2,9 +2,10 @@
 //!
 //! The snapshot is the whole replicated state as one postcard blob
 //! ([`SnapshotPayload`]: cluster metadata, a few KB). It is captured under the
-//! `Inner` lock, so it is consistent with exactly one `last_applied`, and
-//! stored in the same step: `open()` restores from the stored blob and replays
-//! only the log after it.
+//! `Inner` lock, under which `apply` and `install_snapshot` both write
+//! `last_applied` and publish the state it stands for, so it is consistent with
+//! exactly one `last_applied`. It is stored in the same step: `open()` restores
+//! from the stored blob and replays only the log after it.
 
 use crate::metrics::{self};
 use raft_kit::RaftSnapshotBuilder;

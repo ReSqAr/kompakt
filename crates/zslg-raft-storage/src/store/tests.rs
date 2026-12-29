@@ -1202,3 +1202,97 @@ fn key_order_matches_tuple_order() {
         prop_assert_eq!(k1.cmp(&k2), (p1, s1).cmp(&(p2, s2)));
     });
 }
+
+/// The entry a snapshot says it includes, and the generation of the state in
+/// it. In these tests every entry is accepted, so the two must be equal.
+fn named_and_held(snapshot: &zslg_raft::FullSnapshot) -> (u64, u64) {
+    let payload: SnapshotPayload = postcard::from_bytes(&snapshot.snapshot).expect("payload");
+    (
+        payload.last_applied.map_or(0, |id| id.index),
+        payload.generation.0,
+    )
+}
+
+/// Build snapshots until `changes` is through, as openraft does: in a task of
+/// its own. Ends early at the first one whose state is not that of the entry it
+/// names, so that this is the one the store holds, and returns it.
+async fn torn_snapshot_during(
+    s: &RocksRaftStorage,
+    changes: impl Future<Output = ()>,
+) -> Option<(u64, u64)> {
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (mut builder, stop) = (s.clone(), done.clone());
+    let building = tokio::spawn(async move {
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let snapshot = builder.build_snapshot().await.expect("build");
+            let (named, held) = named_and_held(&snapshot);
+            if named != held {
+                return Some((named, held));
+            }
+        }
+        None
+    });
+    changes.await;
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    building.await.expect("builder")
+}
+
+/// A snapshot built while entries are applied holds what they did, up to the
+/// one it names, and a node that restarts from it has every entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_built_during_apply_holds_the_state_it_names() {
+    const ENTRIES: u64 = 500;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("raft.db");
+    let mut s = storage_at(&path, RaftStateHandle::new()).await;
+    let leader = leader(1, nid(1));
+    let mut applying = s.clone();
+    let torn = torn_snapshot_during(&s, async move {
+        for index in 1..ENTRIES {
+            let entry = fenced_entry(index, RaftGeneration(index - 1), leader, &[nid(1)]);
+            append(&mut applying, vec![entry.clone()]).await;
+            apply_entries(&mut applying, &[entry]).await;
+        }
+    })
+    .await;
+    // One more, after the last snapshot: what a restart has to replay.
+    let last = fenced_entry(ENTRIES, RaftGeneration(ENTRIES - 1), leader, &[nid(1)]);
+    append(&mut s, vec![last.clone()]).await;
+    apply_entries(&mut s, &[last]).await;
+    drop(s);
+
+    let restarted = RaftStateHandle::new();
+    let _reopened = storage_at(&path, restarted.clone()).await;
+    assert_eq!(
+        (torn, restarted.snapshot().generation.0),
+        (None, ENTRIES),
+        "(entry named, state held) of a torn snapshot, and the state after a restart"
+    );
+}
+
+/// The same while a leader's snapshots are installed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_built_during_an_install_holds_the_state_it_names() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let leader = leader(1, nid(1));
+    let mut sender = storage_at(&dir.path().join("sender.db"), RaftStateHandle::new()).await;
+    let mut sent = Vec::new();
+    for index in 1..=300 {
+        let entry = fenced_entry(index, RaftGeneration(index - 1), leader, &[nid(1)]);
+        apply_entries(&mut sender, &[entry]).await;
+        sent.push(sender.build_snapshot().await.expect("build"));
+    }
+
+    let s = storage_at(&dir.path().join("receiver.db"), RaftStateHandle::new()).await;
+    let mut installing = s.clone();
+    let torn = torn_snapshot_during(&s, async move {
+        for snapshot in sent {
+            installing
+                .install_snapshot(&snapshot.meta, snapshot.snapshot)
+                .await
+                .expect("install");
+        }
+    })
+    .await;
+    assert_eq!(torn, None, "(entry named, state held)");
+}

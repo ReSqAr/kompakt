@@ -74,7 +74,7 @@ impl RaftStateMachine<TypeConfig> for RocksRaftStorage {
         };
 
         let inner = self.inner.clone();
-        let (responses, staged, raft_state) = blocking(move || {
+        let responses = blocking(move || {
             let _probe = metrics::raft_apply_probe();
             let inner = inner.lock();
             let mut responses = Vec::with_capacity(entries.len());
@@ -132,16 +132,21 @@ impl RaftStateMachine<TypeConfig> for RocksRaftStorage {
             }
             inner.storage.write(batch).map_err(io_err)?;
             inner.storage.fence().map_err(io_err)?;
-            Ok((responses, staged, inner.raft_state.clone()))
+            // Still under the lock: openraft builds snapshots in a task of its
+            // own, and one that saw the new `last_applied` with the old state
+            // would name entries it lacks. A node restored from it never
+            // replays them, and the fence then refuses every later entry.
+            for (state, generation) in staged {
+                inner
+                    .raft_state
+                    .apply_replicated(state, generation)
+                    .map_err(io_err)?;
+            }
+            Ok(responses)
         })
         .await?;
 
         metrics::raft_applied_log_index(u64::from(last_index));
-        for (state, generation) in staged {
-            raft_state
-                .apply_replicated(state, generation)
-                .map_err(io_err)?;
-        }
         for (response, responder) in responses.into_iter().zip(responders) {
             if let Some(responder) = responder {
                 responder.send(response);
@@ -165,7 +170,7 @@ impl RaftStateMachine<TypeConfig> for RocksRaftStorage {
     ) -> Result<(), std::io::Error> {
         let meta = meta.clone();
         let inner = self.inner.clone();
-        let (payload_apply, payload_gen, raft_state) = blocking(move || {
+        blocking(move || {
             let _probe = metrics::raft_install_snapshot_probe();
             let inner = inner.lock();
             let payload: SnapshotPayload =
@@ -197,13 +202,13 @@ impl RaftStateMachine<TypeConfig> for RocksRaftStorage {
             put_meta(&mut batch, &cf, RaftMetaSlot::SnapshotBlob, &stored).map_err(io_err)?;
             inner.storage.write(batch).map_err(io_err)?;
             inner.storage.fence().map_err(io_err)?;
-            Ok((payload.apply, payload.generation, inner.raft_state.clone()))
+            // Under the lock for the same reason as in `apply`.
+            let mut restored = (*payload.apply.snapshot()).clone();
+            restored.generation = payload.generation;
+            inner.raft_state.replace(restored);
+            Ok(())
         })
-        .await?;
-        let mut restored = (*payload_apply.snapshot()).clone();
-        restored.generation = payload_gen;
-        raft_state.replace(restored);
-        Ok(())
+        .await
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<FullSnapshot>, std::io::Error> {
