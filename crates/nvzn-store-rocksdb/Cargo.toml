@@ -16,6 +16,7 @@ nvzn-projection = { workspace = true }
 nvzn-store = { workspace = true }
 nvzn-types = { workspace = true }
 rust-rocksdb = { workspace = true }
+rustix = { workspace = true }
 
 [dev-dependencies]
 metrics = { workspace = true }
