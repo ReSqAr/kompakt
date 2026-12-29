@@ -230,6 +230,42 @@ async fn outcome_channel_full_does_not_block_the_flush_loop() {
     drop(full_rx);
 }
 
+/// Once the flush loop has ended, `submit` answers on the caller's own thread.
+/// That thread may be the one draining the outcome channel (`Replica::write`
+/// submits as it is pulled), so a full channel must not block it: it would wait
+/// for itself, and the node's shutdown for it.
+#[tokio::test]
+async fn submit_after_shutdown_does_not_block_on_a_full_outcome_channel() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cancel = CancellationToken::new();
+    let (store, flush_handle) = ReplicaLogStore::open_with_flush(
+        crate::testing::open_for_test(&dir.path().join("replica-log")).expect("storage"),
+        cancel.clone(),
+    )
+    .await
+    .expect("open_with_flush");
+    cancel.cancel();
+    flush_handle.await.expect("join").expect("flush loop");
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let completion: Completion = Arc::new(tx);
+    let (done_tx, done) = crossbeam_channel::bounded(1);
+    std::thread::spawn(move || {
+        for i in 0..2u8 {
+            store.submit(
+                make_data(i, 100, b"x"),
+                test_guard(Hlc::ZERO),
+                completion.clone(),
+            );
+        }
+        let _ = done_tx.send(());
+    });
+    done.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("`submit` must return while its outcome channel is full");
+    let (_, answer) = rx.try_recv().expect("the first write is answered");
+    assert!(answer.is_err(), "nothing was written: {answer:?}");
+}
+
 /// An over-cap payload is rejected **on its own**: the writes queued beside
 /// it in the same batch still commit, the flush loop stays alive, and the
 /// rejected write consumes no `LogIndex` (the log stays gapless). Letting one

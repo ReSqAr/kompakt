@@ -45,6 +45,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::Error;
+use crate::metrics;
 use crossbeam_combinators::{
     Channel, Fanout, FanoutConfig, Linger, OverflowPolicy, Registry, Segment, broadcast,
 };
@@ -328,7 +329,7 @@ impl ReplicaLog for ReplicaLogStore {
     /// backpressure (bounded, cap `ReplicaLogConfig::write_channel_capacity`);
     /// safe to call from
     /// any thread (a sync channel, not tokio). If the store has shut down, the
-    /// error is sent inline to `completion`.
+    /// error is sent inline to `completion`, or dropped if that is full.
     fn submit(&self, record: Data, admission: Admission, completion: Completion) {
         let data_id = record.data_id;
         let pending = PendingWrite {
@@ -340,12 +341,23 @@ impl ReplicaLog for ReplicaLogStore {
         if let Err(crossbeam_channel::SendError(pending)) = self.write_tx.send(pending) {
             // Shutdown: the flush loop is gone. Resolve inline so the caller still
             // hears back (the HlcGuard drops with the PendingWrite here).
-            let _ = pending.completion.send((
-                data_id,
-                Err(zslg_log::Error::Log(LogError::Storage(
-                    "replica log store shut down".into(),
-                ))),
-            ));
+            //
+            // `try_send`, as in the flush loop: the caller may be the thread that
+            // drains `completion` (`Replica::write` submits as it is pulled), and
+            // blocking on a full channel would then never end. The writer resends
+            // what it has no answer for.
+            if pending
+                .completion
+                .try_send((
+                    data_id,
+                    Err(zslg_log::Error::Log(LogError::Storage(
+                        "replica log store shut down".into(),
+                    ))),
+                ))
+                .is_err()
+            {
+                metrics::replica_outcome_dropped();
+            }
         }
     }
 
