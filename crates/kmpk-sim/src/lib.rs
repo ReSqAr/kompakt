@@ -35,6 +35,12 @@ pub struct Faults {
     pub drop_one_in: u64,
     /// How long a sync takes, in ms, uniform in this range.
     pub sync: (u64, u64),
+    /// One message in this many arrives late, by `late` ms on top of its
+    /// delay: long after the messages sent around it. 0 for none.
+    pub late_one_in: u64,
+    pub late: (u64, u64),
+    /// One message in this many arrives twice; 0 for none.
+    pub dup_one_in: u64,
 }
 
 impl Default for Faults {
@@ -43,6 +49,9 @@ impl Default for Faults {
             delay: (1, 5),
             drop_one_in: 0,
             sync: (1, 3),
+            late_one_in: 0,
+            late: (0, 0),
+            dup_one_in: 0,
         }
     }
 }
@@ -94,6 +103,9 @@ struct Host {
     /// The stamp of the last stable entry handed out since the node started.
     last_stamp: Option<(kmpk_types::Hlc, NodeId)>,
     settled: kmpk_types::Hlc,
+    /// The node's wall clock: `now * rate / 1000 + offset`, never below 0.
+    clock_rate: u64,
+    clock_offset: i64,
 }
 
 /// When a write was submitted, acknowledged and stable, in virtual ms.
@@ -121,6 +133,8 @@ pub struct World {
     order: u64,
     /// Pairs that cannot talk.
     cut: BTreeSet<(NodeId, NodeId)>,
+    /// Links on which a message sent before `.0` takes `.1` ms longer.
+    slow: BTreeMap<(NodeId, NodeId), (u64, u64)>,
     genesis: View,
     tune: fn(&mut Config),
     /// The stable order as the first node to reach each index saw it.
@@ -148,6 +162,7 @@ impl World {
             queue: BinaryHeap::new(),
             order: 0,
             cut: BTreeSet::new(),
+            slow: BTreeMap::new(),
             genesis: View::genesis(ids.clone()),
             tune,
             canon: Vec::new(),
@@ -175,6 +190,8 @@ impl World {
             saved: (0, Cursor::start()),
             last_stamp: None,
             settled: kmpk_types::Hlc::ZERO,
+            clock_rate: 1000,
+            clock_offset: 0,
         };
         self.hosts.insert(id, host);
         self.boot(id, founding);
@@ -192,7 +209,7 @@ impl World {
     fn boot(&mut self, id: NodeId, founding: bool) {
         let cfg = self.config(id);
         let genesis = founding.then(|| self.genesis.clone());
-        let now = self.now;
+        let now = self.wall(id);
         let Some(host) = self.hosts.get_mut(&id) else {
             return;
         };
@@ -248,6 +265,46 @@ impl World {
         self.cut.clear();
     }
 
+    /// Give `id` a wall clock of its own: it runs at `rate` per mille of
+    /// real time and is `offset` ms off. Calling it again makes the clock
+    /// jump, forwards or backwards.
+    pub fn set_clock(&mut self, id: NodeId, offset: i64, rate: u64) {
+        if let Some(host) = self.hosts.get_mut(&id) {
+            host.clock_offset = offset;
+            host.clock_rate = rate;
+        }
+    }
+
+    /// What `id`'s wall clock shows.
+    #[must_use]
+    pub fn wall(&self, id: NodeId) -> u64 {
+        let Some(host) = self.hosts.get(&id) else {
+            return self.now;
+        };
+        let scaled = self.now.saturating_mul(host.clock_rate) / 1000;
+        scaled.saturating_add_signed(host.clock_offset)
+    }
+
+    /// A latency spike: for the next `for_ms`, what `from` sends to `to`
+    /// takes `extra` ms longer.
+    pub fn spike(&mut self, from: NodeId, to: NodeId, extra: u64, for_ms: u64) {
+        self.slow
+            .insert((from, to), (self.now.saturating_add(for_ms), extra));
+    }
+
+    /// The stable order so far: for each entry, the node it was written at
+    /// and its request number.
+    #[must_use]
+    pub fn canon(&self) -> Vec<(NodeId, u64)> {
+        self.canon
+            .iter()
+            .filter_map(|(stream, _, payload)| {
+                let raw = <[u8; 8]>::try_from(payload.as_ref()).ok()?;
+                Some((stream.origin, u64::from_le_bytes(raw)))
+            })
+            .collect()
+    }
+
     /// Submit a write to `id`. Its payload is its request number, which is
     /// how the checks recognise it later.
     pub fn write(&mut self, id: NodeId) -> u64 {
@@ -298,7 +355,7 @@ impl World {
     }
 
     fn input(&mut self, id: NodeId, input: Input) {
-        let now = self.now;
+        let now = self.wall(id);
         let Some(host) = self.hosts.get_mut(&id) else {
             return;
         };
@@ -325,7 +382,25 @@ impl World {
                         || (self.faults.drop_one_in > 0
                             && self.rng.below(self.faults.drop_one_in) == 0);
                     if !lost {
-                        let delay = self.rng.between(self.faults.delay.0, self.faults.delay.1);
+                        let mut delay = self.rng.between(self.faults.delay.0, self.faults.delay.1);
+                        if let Some(&(until, extra)) = self.slow.get(&(id, to))
+                            && self.now < until
+                        {
+                            delay = delay.saturating_add(extra);
+                        }
+                        if self.faults.late_one_in > 0
+                            && self.rng.below(self.faults.late_one_in) == 0
+                        {
+                            let late = self.rng.between(self.faults.late.0, self.faults.late.1);
+                            delay = delay.saturating_add(late);
+                        }
+                        if self.faults.dup_one_in > 0 && self.rng.below(self.faults.dup_one_in) == 0
+                        {
+                            let again = delay
+                                .saturating_add(self.rng.between(0, self.faults.delay.1.max(1)));
+                            let msg = msg.clone();
+                            self.schedule(again, Event::Deliver { to, from: id, msg });
+                        }
                         self.schedule(delay, Event::Deliver { to, from: id, msg });
                     }
                 }

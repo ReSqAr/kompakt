@@ -28,7 +28,7 @@ fn summary(name: &str, mut v: Vec<u64>) -> (u64, u64) {
     v.sort_unstable();
     let (p50, p99, max) = (pct(&v, 50), pct(&v, 99), *v.last().unwrap());
     println!(
-        "  {name:<28} p50 {p50:>4} ms   p99 {p99:>4} ms   max {max:>4} ms   (n={})",
+        "  {name:<40} p50 {p50:>4} ms   p99 {p99:>4} ms   max {max:>4} ms   (n={})",
         v.len()
     );
     (p50, max)
@@ -126,4 +126,88 @@ fn one_node_dies() {
     assert!(ack_max <= 200, "ack max {ack_max}");
     assert!((300..700).contains(&stall), "stall {stall}");
     w.check_settled();
+}
+
+/// What the guarantee costs: how long writes take to be stable on every
+/// node when the network is slow, when one link has a latency spike, and
+/// when the clocks disagree.
+#[test]
+fn slow_links_spikes_and_clock_offsets() {
+    let stable = |name: &str, delay: u64, spike: u64, offsets: [i64; 3]| {
+        let mut w = world(delay, 1);
+        for (n, offset) in [1, 2, 3].into_iter().zip(offsets) {
+            w.set_clock(NodeId(n), offset, 1000);
+        }
+        w.run_until(w.now + 200);
+        if spike > 0 {
+            // Halfway through the writes, node 1 is slow to reach node 2.
+            w.run_until(w.now + 1);
+            let f = run_with(&mut w, &[1, 2, 3], 1, 2_000, |w, at| {
+                if at == 1_000 {
+                    w.spike(NodeId(1), NodeId(2), spike, 50);
+                }
+            });
+            w.check_settled();
+            return summary(name, f.stable_everywhere);
+        }
+        let f = run(&mut w, &[1, 2, 3], 1, 2_000);
+        w.check_settled();
+        summary(name, f.stable_everywhere)
+    };
+    println!("all three write; time until stable on every node");
+    let (base, _) = stable("1 ms links", 1, 0, [0, 0, 0]);
+    let (far, _) = stable("50 ms links", 50, 0, [0, 0, 0]);
+    let (skewed, _) = stable(
+        "1 ms links, clocks 5 s and 9 s apart",
+        1,
+        0,
+        [0, 5_000, 9_000],
+    );
+    stable("1 ms links, 100 ms spike on one link", 1, 100, [0, 0, 0]);
+    stable("1 ms links, 250 ms spike on one link", 1, 250, [0, 0, 0]);
+    stable("1 ms links, 1 s spike on one link", 1, 1_000, [0, 0, 0]);
+    // The delay follows the links, not the clocks.
+    assert!(far >= 100, "stable p50 {far} on 50 ms links");
+    assert!(
+        skewed <= base + 3,
+        "stable p50 {skewed} with clocks apart, {base} without"
+    );
+}
+
+fn run_with(
+    world: &mut World,
+    writers: &[u32],
+    every: u64,
+    ms: u64,
+    mut at_ms: impl FnMut(&mut World, u64),
+) -> Figures {
+    let start = world.now;
+    let until = start + ms;
+    let mut n = 0usize;
+    let mut reqs = Vec::new();
+    while world.now < until {
+        at_ms(world, world.now - start);
+        let to = NodeId(writers[n % writers.len()]);
+        reqs.push((world.write(to), to));
+        n += 1;
+        world.run_until(world.now + every);
+    }
+    world.run_until(world.now + 5_000);
+    let mut figures = Figures {
+        ack: Vec::new(),
+        stable_at_origin: Vec::new(),
+        stable_everywhere: Vec::new(),
+    };
+    for (req, origin) in reqs {
+        let t = &world.timings()[&req];
+        // A write caught in a view change may fail; only stable ones count.
+        if let (Some(acked), Some(at)) = (t.acked, t.stable.get(&origin)) {
+            figures.ack.push(acked - t.submitted);
+            figures.stable_at_origin.push(at - t.submitted);
+            figures
+                .stable_everywhere
+                .push(t.stable.values().max().unwrap() - t.submitted);
+        }
+    }
+    figures
 }
